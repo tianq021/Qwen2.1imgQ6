@@ -1,0 +1,6 @@
+{
+  "model_id": "realesrgan-anime-6b",
+  "tile_size": 128,
+  "repeats": 1,
+  "output_format": "png"
+}

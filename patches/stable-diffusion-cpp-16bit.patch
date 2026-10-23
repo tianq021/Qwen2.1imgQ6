@@ -1,0 +1,1091 @@
+diff --git a/examples/common/png16.cpp b/examples/common/png16.cpp
+new file mode 100644
+index 0000000..cff8fbc
+--- /dev/null
++++ b/examples/common/png16.cpp
+@@ -0,0 +1,105 @@
++#include "png16.h"
++
++#include <cstddef>
++#include <cstdlib>
++
++#include "miniz.h"
++
++namespace {
++
++void put_u32(std::vector<uint8_t>& out, uint32_t value) {
++    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
++    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
++    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
++    out.push_back(static_cast<uint8_t>(value & 0xFFu));
++}
++
++// Appends length, type, data and the CRC over type+data.
++void append_chunk(std::vector<uint8_t>& out, const char type[4], const std::vector<uint8_t>& data) {
++    put_u32(out, static_cast<uint32_t>(data.size()));
++    const std::size_t crc_start = out.size();
++    out.insert(out.end(), type, type + 4);
++    out.insert(out.end(), data.begin(), data.end());
++    const mz_ulong crc = mz_crc32(0, out.data() + crc_start, out.size() - crc_start);
++    put_u32(out, static_cast<uint32_t>(crc));
++}
++
++void append_itxt(std::vector<uint8_t>& out, const std::string& keyword, const std::string& utf8) {
++    std::vector<uint8_t> payload;
++    payload.reserve(keyword.size() + utf8.size() + 5);
++    payload.insert(payload.end(), keyword.begin(), keyword.end());
++    payload.push_back(0);  // keyword terminator
++    payload.push_back(0);  // compression flag: uncompressed
++    payload.push_back(0);  // compression method
++    payload.push_back(0);  // empty language tag
++    payload.push_back(0);  // empty translated keyword
++    payload.insert(payload.end(), utf8.begin(), utf8.end());
++    append_chunk(out, "iTXt", payload);
++}
++
++}  // namespace
++
++namespace sd_hp {
++
++std::vector<uint8_t> encode_png16(const uint16_t* pixels,
++                                  int width,
++                                  int height,
++                                  int channels,
++                                  const std::string& text_keyword,
++                                  const std::string& text_utf8,
++                                  int compression_level) {
++    if (pixels == nullptr || width <= 0 || height <= 0 || (channels != 3 && channels != 4)) {
++        return {};
++    }
++
++    // One filter byte per scanline; filter type 0 keeps stored samples untouched.
++    const std::size_t samples_per_row = static_cast<std::size_t>(width) * static_cast<std::size_t>(channels);
++    const std::size_t row_bytes       = samples_per_row * 2;
++    std::vector<uint8_t> raw;
++    raw.reserve((row_bytes + 1) * static_cast<std::size_t>(height));
++    for (int y = 0; y < height; ++y) {
++        raw.push_back(0);
++        const uint16_t* row = pixels + static_cast<std::size_t>(y) * samples_per_row;
++        for (std::size_t i = 0; i < samples_per_row; ++i) {
++            raw.push_back(static_cast<uint8_t>(row[i] >> 8));
++            raw.push_back(static_cast<uint8_t>(row[i] & 0xFFu));
++        }
++    }
++
++    mz_ulong bound = mz_compressBound(static_cast<mz_ulong>(raw.size()));
++    if (bound == 0) {
++        return {};
++    }
++    std::vector<uint8_t> compressed(static_cast<std::size_t>(bound));
++    mz_ulong compressed_size = bound;
++    if (mz_compress2(compressed.data(), &compressed_size, raw.data(), static_cast<mz_ulong>(raw.size()),
++                     compression_level) != MZ_OK) {
++        return {};
++    }
++    compressed.resize(static_cast<std::size_t>(compressed_size));
++
++    std::vector<uint8_t> out;
++    out.reserve(compressed.size() + 128);
++    static const uint8_t signature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
++    out.insert(out.end(), signature, signature + 8);
++
++    std::vector<uint8_t> ihdr;
++    put_u32(ihdr, static_cast<uint32_t>(width));
++    put_u32(ihdr, static_cast<uint32_t>(height));
++    ihdr.push_back(16);                                        // bit depth
++    ihdr.push_back(static_cast<uint8_t>(channels == 3 ? 2 : 6));  // color type
++    ihdr.push_back(0);                                         // deflate
++    ihdr.push_back(0);                                         // adaptive filtering
++    ihdr.push_back(0);                                         // no interlace
++    append_chunk(out, "IHDR", ihdr);
++
++    if (!text_keyword.empty()) {
++        append_itxt(out, text_keyword, text_utf8);
++    }
++
++    append_chunk(out, "IDAT", compressed);
++    append_chunk(out, "IEND", {});
++    return out;
++}
++
++}  // namespace sd_hp
+diff --git a/examples/common/png16.h b/examples/common/png16.h
+new file mode 100644
+index 0000000..f8f1c84
+--- /dev/null
++++ b/examples/common/png16.h
+@@ -0,0 +1,23 @@
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace sd_hp {
++
++// Encode interleaved 16-bit samples as a PNG with bit depth 16.
++// channels must be 3 (RGB, color type 2) or 4 (RGBA, color type 6).
++// Every sample is written verbatim in big-endian order; there is no 8-bit
++// intermediate and no rounding beyond what the caller already did.
++// An optional iTXt chunk (UTF-8, uncompressed) is inserted before IDAT.
++// Returns an empty vector on invalid input or encoder failure.
++std::vector<uint8_t> encode_png16(const uint16_t* pixels,
++                                  int width,
++                                  int height,
++                                  int channels,
++                                  const std::string& text_keyword = std::string(),
++                                  const std::string& text_utf8    = std::string(),
++                                  int compression_level           = 6);
++
++}  // namespace sd_hp
+diff --git a/examples/server/CMakeLists.txt b/examples/server/CMakeLists.txt
+index 58260be..4926d8d 100644
+--- a/examples/server/CMakeLists.txt
++++ b/examples/server/CMakeLists.txt
+@@ -66,6 +66,7 @@ add_executable(${TARGET}
+     ../common/common.cpp
+     ../common/log.cpp
+     ../common/media_io.cpp
++    ../common/png16.cpp
+     main.cpp
+     runtime.cpp
+     model_catalog.cpp
+diff --git a/examples/server/async_jobs.cpp b/examples/server/async_jobs.cpp
+index 7f3c8a1..f19c38c 100644
+--- a/examples/server/async_jobs.cpp
++++ b/examples/server/async_jobs.cpp
+@@ -8,8 +8,31 @@
+ 
+ #include "common/log.h"
+ #include "common/media_io.h"
++#include "common/png16.h"
+ #include "common/resource_owners.hpp"
+ 
++class SDImageU16Vec {
++public:
++    SDImageU16Vec() = default;
++    SDImageU16Vec(const SDImageU16Vec&)            = delete;
++    SDImageU16Vec& operator=(const SDImageU16Vec&) = delete;
++    ~SDImageU16Vec() {
++        if (images_ != nullptr) {
++            free_sd_images_u16(images_, count_);
++        }
++    }
++    void adopt(sd_image_u16_t* images, int count) {
++        images_ = images;
++        count_  = count;
++    }
++    int count() const { return count_; }
++    const sd_image_u16_t& operator[](int index) const { return images_[index]; }
++
++private:
++    sd_image_u16_t* images_ = nullptr;
++    int count_              = 0;
++};
++
+ static void preview_callback(int step, int frame_count, sd_image_t* frames, bool is_noisy, void* data) {
+     (void)is_noisy;
+     if (frame_count <= 0 || frames == nullptr || frames[0].data == nullptr) {
+@@ -187,10 +210,13 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
+         } else {
+             json images = json::array();
+             for (size_t i = 0; i < job.result_images_b64.size(); ++i) {
+-                images.push_back({{"index", i}, {"b64_json", job.result_images_b64[i]}});
++                images.push_back({{"index", i},
++                                  {"b64_json", job.result_images_b64[i]},
++                                  {"bit_depth", job.img_gen.output_bit_depth}});
+             }
+             result["result"] = {
+                 {"output_format", job.img_gen.output_format},
++                {"output_bit_depth", job.img_gen.output_bit_depth},
+                 {"images", images},
+             };
+         }
+@@ -230,6 +256,65 @@ bool execute_img_gen_job(ServerRuntime& runtime,
+                          std::vector<std::string>& output_images,
+                          std::string& error_message) {
+     sd_img_gen_params_t params = job.img_gen.to_sd_img_gen_params_t();
++    const bool high_precision  = job.img_gen.output_bit_depth == 16;
++
++    if (high_precision) {
++        SDImageU16Vec results;
++        {
++            std::lock_guard<std::mutex> lock(*runtime.sd_ctx_mutex);
++            set_preview_callback(job);
++            sd_image_u16_t* raw_results = nullptr;
++            int num_results             = 0;
++            if (!generate_image_u16(runtime.sd_ctx, &params, &raw_results, &num_results)) {
++                raw_results = nullptr;
++                num_results = 0;
++            }
++            clear_preview_callback();
++            results.adopt(raw_results, num_results);
++        }
++
++        const int num_results = results.count();
++        if (num_results <= 0) {
++            error_message = "generate_image_u16 returned no results";
++            return false;
++        }
++
++        int batch_count      = job.img_gen.gen_params.batch_count;
++        int images_per_batch = batch_count > 0 ? std::max(1, num_results / batch_count) : 1;
++        for (int i = 0; i < num_results; ++i) {
++            const sd_image_u16_t& image = results[i];
++            if (image.data == nullptr) {
++                continue;
++            }
++            if (image.channel != 3 && image.channel != 4) {
++                error_message = "16-bit output supports 3 or 4 channels";
++                return false;
++            }
++
++            const std::string metadata = job.img_gen.gen_params.embed_image_metadata
++                                             ? get_image_params(*runtime.ctx_params,
++                                                                job.img_gen.gen_params,
++                                                                job.img_gen.gen_params.seed + i / images_per_batch)
++                                             : "";
++            auto image_bytes           = sd_hp::encode_png16(image.data,
++                                                             static_cast<int>(image.width),
++                                                             static_cast<int>(image.height),
++                                                             static_cast<int>(image.channel),
++                                                             "parameters",
++                                                             metadata,
++                                                             6);
++            if (image_bytes.empty()) {
++                continue;
++            }
++            output_images.push_back(base64_encode(image_bytes));
++        }
++
++        if (output_images.empty()) {
++            error_message = "16-bit PNG encoding produced no output";
++            return false;
++        }
++        return true;
++    }
+ 
+     SDImageVec results;
+ 
+diff --git a/examples/server/routes_models.cpp b/examples/server/routes_models.cpp
+index ea14eb8..40d81af 100644
+--- a/examples/server/routes_models.cpp
++++ b/examples/server/routes_models.cpp
+@@ -115,7 +115,64 @@ static void change_model(ServerRuntime& runtime, const httplib::Request& req, ht
+     }
+ }
+ 
++static json component_status(ServerRuntime& runtime) {
++    json components = json::object();
++    for (const char* key : {"diffusion_model", "text_encoder", "vae", "vision"}) {
++        sd_component_info_t info{};
++        if (runtime.sd_ctx != nullptr && !sd_ctx_get_component_info(runtime.sd_ctx, key, &info)) {
++            throw std::runtime_error("Component residency is busy");
++        }
++        components[key] = {{"supported", runtime.sd_ctx == nullptr || info.supported},
++                           {"tensors", info.tensors}, {"loaded_tensors", info.loaded_tensors},
++                           {"weight_bytes", info.weight_bytes}, {"loaded_weight_bytes", info.loaded_weight_bytes},
++                           {"host_buffer_bytes", info.host_buffer_bytes}, {"device_buffer_bytes", info.device_buffer_bytes}};
++    }
++    return json({{"components", components}, {"individual_preload_supported", true}});
++}
++
+ void register_model_endpoints(httplib::Server& svr, ServerRuntime& runtime) {
++    svr.Get("/sdcpp/v1/models/components", [&runtime](const httplib::Request&, httplib::Response& res) {
++        std::shared_lock<std::shared_mutex> lock(runtime.models->runtime_mutex, std::try_to_lock);
++        if (!lock.owns_lock()) {
++            model_error(res, 409, "model_busy", "A model operation is running");
++            return;
++        }
++        try {
++            res.set_content(component_status(runtime).dump(), "application/json");
++        } catch (const std::exception& e) {
++            model_error(res, 409, "model_busy", e.what());
++        }
++    });
++    svr.Post("/sdcpp/v1/models/components/(diffusion_model|text_encoder|vae|vision)/(load|release)", [&runtime](const httplib::Request& req, httplib::Response& res) {
++        std::unique_lock<std::shared_mutex> lock(runtime.models->runtime_mutex, std::try_to_lock);
++        if (!lock.owns_lock()) {
++            model_error(res, 409, "model_busy", "A model operation is running");
++            return;
++        }
++        {
++            std::lock_guard<std::mutex> jobs_lock(runtime.async_job_manager->mutex);
++            if (count_pending_jobs(*runtime.async_job_manager) != 0) {
++                model_error(res, 409, "model_busy", "Finish or cancel generation jobs first");
++                return;
++            }
++        }
++        if (runtime.sd_ctx == nullptr) {
++            model_error(res, 409, "model_not_loaded", "Create a model context first");
++            return;
++        }
++        const std::string key = req.matches[1];
++        try {
++            const bool ok = req.matches[2] == "load" ? sd_ctx_load_component(runtime.sd_ctx, key.c_str())
++                                                     : sd_ctx_release_component(runtime.sd_ctx, key.c_str());
++            if (!ok) {
++                model_error(res, 422, "component_operation_failed", "Component unavailable, busy, or mmap is enabled");
++                return;
++            }
++            res.set_content(component_status(runtime).dump(), "application/json");
++        } catch (const std::exception& e) {
++            model_error(res, 422, "component_operation_failed", e.what());
++        }
++    });
+     svr.Get("/sdcpp/v1/recipes", [&runtime](const httplib::Request&, httplib::Response& res) {
+         auto& models = *runtime.models;
+         std::lock_guard<std::mutex> lock(models.catalog_mutex);
+diff --git a/examples/server/routes_sdcpp.cpp b/examples/server/routes_sdcpp.cpp
+index 7e93e5e..bf28410 100644
+--- a/examples/server/routes_sdcpp.cpp
++++ b/examples/server/routes_sdcpp.cpp
+@@ -422,6 +422,7 @@ static json make_capabilities_json(ServerRuntime& runtime) {
+     result["schedulers"]             = schedulers;
+     result["output_formats"]         = top_level_output_formats;
+     result["output_formats_by_mode"] = output_formats_by_mode;
++    result["output_bit_depths"]      = json::array({8, 16});
+     result["features"]               = top_level_features;
+     result["features_by_mode"]       = features_by_mode;
+     result["loras"]                  = available_loras;
+@@ -450,6 +451,16 @@ static bool parse_img_gen_request(const json& body,
+     if (!assign_output_options(request, output_format, output_compression, true, error_message)) {
+         return false;
+     }
++    const int output_bit_depth = body.value("output_bit_depth", 8);
++    if (output_bit_depth != 8 && output_bit_depth != 16) {
++        error_message = "output_bit_depth must be 8 or 16";
++        return false;
++    }
++    if (output_bit_depth == 16 && request.output_format != "png") {
++        error_message = "output_bit_depth 16 requires output_format png";
++        return false;
++    }
++    request.output_bit_depth = output_bit_depth;
+     request.preview_mode     = body.value("preview", std::string("none"));
+     request.preview_interval = body.value("preview_interval", 1);
+     // Intentionally disable prompt-embedded LoRA tag parsing for server APIs.
+diff --git a/examples/server/runtime.h b/examples/server/runtime.h
+index d9272f6..f06c910 100644
+--- a/examples/server/runtime.h
++++ b/examples/server/runtime.h
+@@ -71,6 +71,7 @@ struct ImgGenJobRequest {
+     SDGenerationParams gen_params;
+     std::string output_format = "png";
+     int output_compression    = 100;
++    int output_bit_depth      = 8;  // 8 or 16; 16 is PNG-only and skips the uint8 path
+     std::string preview_mode  = "none";
+     int preview_interval      = 1;
+ 
+diff --git a/include/stable-diffusion.h b/include/stable-diffusion.h
+index 404d8cb..3055960 100644
+--- a/include/stable-diffusion.h
++++ b/include/stable-diffusion.h
+@@ -269,6 +269,15 @@ typedef struct {
+     uint8_t* data;
+ } sd_image_t;
+ 
++// High-precision image: one uint16 per channel sample, interleaved, 0..65535.
++// Produced directly from the decoded float samples; no uint8 stage is involved.
++typedef struct {
++    uint32_t width;
++    uint32_t height;
++    uint32_t channel;
++    uint16_t* data;
++} sd_image_u16_t;
++
+ typedef struct {
+     // Semicolon-separated target=...,key=value rules. NULL preserves defaults.
+     const char* rules;
+@@ -519,6 +528,21 @@ SD_API char* sd_ctx_params_to_str(const sd_ctx_params_t* sd_ctx_params);
+ 
+ SD_API sd_ctx_t* new_sd_ctx(const sd_ctx_params_t* sd_ctx_params);
+ SD_API void free_sd_ctx(sd_ctx_t* sd_ctx);
++
++typedef struct {
++    bool supported;
++    uint64_t tensors;
++    uint64_t loaded_tensors;
++    uint64_t weight_bytes;
++    uint64_t loaded_weight_bytes;
++    uint64_t host_buffer_bytes;
++    uint64_t device_buffer_bytes;
++} sd_component_info_t;
++
++// Keys: diffusion_model, text_encoder, vae, vision. mmap contexts reject mutations.
++SD_API bool sd_ctx_get_component_info(sd_ctx_t* sd_ctx, const char* key, sd_component_info_t* info);
++SD_API bool sd_ctx_load_component(sd_ctx_t* sd_ctx, const char* key);
++SD_API bool sd_ctx_release_component(sd_ctx_t* sd_ctx, const char* key);
+ SD_API void free_sd_audio(sd_audio_t* audio);
+ 
+ SD_API void sd_sample_params_init(sd_sample_params_t* sample_params);
+@@ -537,6 +561,13 @@ SD_API bool generate_image(sd_ctx_t* sd_ctx,
+                            sd_image_t** images_out,
+                            int* num_images_out);
+ 
++// Same generation, but returns 16-bit samples converted from the VAE float
++// output before any 8-bit quantization. Existing 8-bit callers are unaffected.
++SD_API bool generate_image_u16(sd_ctx_t* sd_ctx,
++                               const sd_img_gen_params_t* sd_img_gen_params,
++                               sd_image_u16_t** images_out,
++                               int* num_images_out);
++
+ enum sd_cancel_mode_t {
+     // Stop the current generation as soon as possible.
+     SD_CANCEL_ALL,
+@@ -644,6 +675,9 @@ SD_API size_t sd_list_devices(char* buffer, size_t buffer_size);
+ // This helps avoid CRT problems on Windows when memory is allocated in the library but freed in the caller, which may use a different CRT.
+ SD_API void free_sd_images(sd_image_t* result_images, int num_images);
+ 
++// Frees images returned by generate_image_u16().
++SD_API void free_sd_images_u16(sd_image_u16_t* result_images, int num_images);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/core/util.cpp b/src/core/util.cpp
+index c1d463e..45805ea 100644
+--- a/src/core/util.cpp
++++ b/src/core/util.cpp
+@@ -790,6 +790,24 @@ sd_image_t tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index)
+     };
+ }
+ 
++sd_image_u16_t tensor_to_sd_image_u16(const sd::Tensor<float>& tensor, int frame_index) {
++    const auto& shape = tensor.shape();
++    GGML_ASSERT(shape.size() == 4 || shape.size() == 5);
++    int width      = static_cast<int>(shape[0]);
++    int height     = static_cast<int>(shape[1]);
++    int channel    = static_cast<int>(shape[shape.size() == 5 ? 3 : 2]);
++    uint16_t* data = (uint16_t*)malloc(static_cast<size_t>(width) * static_cast<size_t>(height) *
++                                       static_cast<size_t>(channel) * sizeof(uint16_t));
++    GGML_ASSERT(data != nullptr);
++    preprocessing_tensor_frame_to_sd_image_u16(tensor, frame_index, data);
++    return {
++        static_cast<uint32_t>(width),
++        static_cast<uint32_t>(height),
++        static_cast<uint32_t>(channel),
++        data,
++    };
++}
++
+ sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
+                                      int target_width,
+                                      int target_height,
+diff --git a/src/core/util.h b/src/core/util.h
+index 0929f60..e958f93 100644
+--- a/src/core/util.h
++++ b/src/core/util.h
+@@ -43,6 +43,9 @@ std::u32string unicode_value_to_utf32(int unicode_value);
+ 
+ sd_image_t tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index = 0);
+ 
++// 16-bit conversion of the same decoded float tensor. No uint8 intermediate.
++sd_image_u16_t tensor_to_sd_image_u16(const sd::Tensor<float>& tensor, int frame_index = 0);
++
+ sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
+                                      int target_width  = -1,
+                                      int target_height = -1,
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+index 4562ebd..087d13a 100644
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -422,6 +422,82 @@ bool ModelManager::validate_registered_tensors() {
+     return ok;
+ }
+ 
++int ModelManager::component_bucket(const std::string& key) {
++    if (key == "diffusion_model") return 0;
++    if (key == "text_encoder") return 1;
++    if (key == "vae") return 2;
++    if (key == "vision") return 3;
++    return -1;
++}
++
++int ModelManager::component_bucket(const TensorState& state) {
++    if (state.component == ModelComponent::Diffusion) return 0;
++    if (state.component == ModelComponent::VAE) return 2;
++    if (state.component == ModelComponent::CLIPVision ||
++        (state.component == ModelComponent::Conditioner &&
++         state.name.rfind("text_encoders.llm.visual.", 0) == 0)) return 3;
++    if (state.component == ModelComponent::Conditioner) return 1;
++    return 100 + static_cast<int>(state.component);
++}
++
++ModelManager::ComponentInfo ModelManager::inspect_component(const std::string& key) const {
++    ComponentInfo info;
++    const int bucket = component_bucket(key);
++    info.supported = bucket >= 0 && !enable_mmap_;
++    if (bucket < 0) return info;
++    for (const auto& state : tensor_states_) {
++        if (state == nullptr || component_bucket(*state) != bucket || should_ignore(*state) ||
++            is_optional_missing_tensor(state->name)) continue;
++        ++info.tensors;
++        info.weight_bytes += ggml_nbytes(state->tensor);
++        if (state->loaded_to_params_backend) {
++            ++info.loaded_tensors;
++            info.loaded_weight_bytes += ggml_nbytes(state->tensor);
++        }
++    }
++    auto add_buffer = [&](ggml_backend_buffer_t buffer) {
++        if (buffer == nullptr) return;
++        if (ggml_backend_buffer_is_host(buffer)) info.host_buffer_bytes += ggml_backend_buffer_get_size(buffer);
++        else info.device_buffer_bytes += ggml_backend_buffer_get_size(buffer);
++    };
++    for (const auto& block : params_storage_blocks_) {
++        if (!block->states.empty() && component_bucket(*block->states.front()) == bucket) add_buffer(block->buffer);
++    }
++    for (const auto& block : compute_staging_blocks_) {
++        if (!block->staged_tensors.empty() && component_bucket(*block->staged_tensors.front().first) == bucket) add_buffer(block->buffer);
++    }
++    return info;
++}
++
++bool ModelManager::load_component(const std::string& key) {
++    if (!inspect_component(key).supported) return false;
++    std::vector<TensorState*> states;
++    for (const auto& state : tensor_states_) {
++        if (state != nullptr && component_bucket(*state) == component_bucket(key)) states.push_back(state.get());
++    }
++    return !states.empty() && load_tensors_to_params_backend(states);
++}
++
++bool ModelManager::release_component(const std::string& key) {
++    if (!inspect_component(key).supported) return false;
++    std::vector<ggml_tensor*> tensors;
++    std::vector<std::pair<TensorState*, ResidencyMode>> modes;
++    const int bucket = component_bucket(key);
++    for (const auto& state : tensor_states_) {
++        if (state != nullptr && component_bucket(*state) == bucket) {
++            if (state->pin_count > 0) return false;
++            tensors.push_back(state->tensor);
++            modes.push_back({state.get(), state->residency_mode});
++        }
++    }
++    if (tensors.empty()) return false;
++    clear_all_prefetched_params();
++    for (auto& entry : modes) entry.first->residency_mode = ResidencyMode::Disk;
++    evict_compute_backend_params(tensors);
++    for (auto& entry : modes) entry.first->residency_mode = entry.second;
++    return inspect_component(key).loaded_tensors == 0;
++}
++
+ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states) {
+     std::vector<TensorState*> need_load;
+     need_load.reserve(states.size());
+@@ -498,7 +574,7 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
+ }
+ 
+ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorState*>& states) {
+-    std::map<std::pair<ggml_backend_t, ggml_backend_buffer_type_t>, std::vector<TensorState*>> states_by_staging_target;
++    std::map<std::tuple<ggml_backend_t, ggml_backend_buffer_type_t, int>, std::vector<TensorState*>> states_by_staging_target;
+     for (TensorState* state : states) {
+         if (state == nullptr || should_ignore(*state) || is_optional_missing_tensor(state->name)) {
+             continue;
+@@ -524,12 +600,12 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
+         if (staging_buft == nullptr) {
+             staging_buft = ggml_backend_get_default_buffer_type(state->compute_backend);
+         }
+-        states_by_staging_target[{state->compute_backend, staging_buft}].push_back(state);
++        states_by_staging_target[{state->compute_backend, staging_buft, component_bucket(*state)}].push_back(state);
+     }
+ 
+     for (const auto& pair : states_by_staging_target) {
+-        ggml_backend_t compute_backend                 = pair.first.first;
+-        ggml_backend_buffer_type_t staging_buft        = pair.first.second;
++        ggml_backend_t compute_backend                 = std::get<0>(pair.first);
++        ggml_backend_buffer_type_t staging_buft        = std::get<1>(pair.first);
+         const std::vector<TensorState*>& target_states = pair.second;
+         if (target_states.empty()) {
+             continue;
+@@ -867,7 +943,7 @@ bool ModelManager::can_mmap_storage(const TensorState& state) const {
+ 
+ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+                                         std::vector<ParamsStorageBlock*>& created_storage_blocks) {
+-    std::map<std::pair<ggml_backend_buffer_type_t, int>, std::vector<TensorState*>> states_by_buffer_type;
++    std::map<std::tuple<ggml_backend_buffer_type_t, int, int>, std::vector<TensorState*>> states_by_buffer_type;
+     for (TensorState* state : states) {
+         if (state == nullptr || state->tensor == nullptr) {
+             continue;
+@@ -876,11 +952,11 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+         if (params_buft == nullptr) {
+             return false;
+         }
+-        states_by_buffer_type[{params_buft, static_cast<int>(state->residency_mode)}].push_back(state);
++        states_by_buffer_type[{params_buft, static_cast<int>(state->residency_mode), component_bucket(*state)}].push_back(state);
+     }
+ 
+     for (const auto& pair : states_by_buffer_type) {
+-        ggml_backend_buffer_type_t params_buft  = pair.first.first;
++        ggml_backend_buffer_type_t params_buft  = std::get<0>(pair.first);
+         const std::vector<TensorState*>& states = pair.second;
+         size_t alignment                        = ggml_backend_buft_get_alignment(params_buft);
+         size_t max_size                         = ggml_backend_buft_get_max_size(params_buft);
+diff --git a/src/model_manager.h b/src/model_manager.h
+index fdb1108..2ed9392 100644
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -268,6 +268,25 @@ public:
+     bool validate_registered_tensors();
+     bool load_all_params_eagerly();
+ 
++    struct ComponentInfo {
++        bool supported = false;
++        size_t tensors = 0;
++        size_t loaded_tensors = 0;
++        size_t weight_bytes = 0;
++        size_t loaded_weight_bytes = 0;
++        size_t host_buffer_bytes = 0;
++        size_t device_buffer_bytes = 0;
++    };
++    ComponentInfo inspect_component(const std::string& key) const;
++    bool load_component(const std::string& key);
++    bool release_component(const std::string& key);
++
++private:
++    static int component_bucket(const TensorState& state);
++    static int component_bucket(const std::string& key);
++
++public:
++
+     bool assign_compute_backend(const std::vector<ggml_tensor*>& tensors,
+                                 ggml_backend_t compute_backend) override;
+     bool prepare_params(const std::vector<ggml_tensor*>& tensors) override;
+diff --git a/src/pipeline/generation.h b/src/pipeline/generation.h
+index 34aa000..81c75be 100644
+--- a/src/pipeline/generation.h
++++ b/src/pipeline/generation.h
+@@ -56,6 +56,11 @@ namespace sd::pipeline {
+                         sd_image_t** images_out,
+                         int* num_images_out);
+ 
++    bool generate_image_u16(StableDiffusionGGML* sd,
++                            const sd_img_gen_params_t* sd_img_gen_params,
++                            sd_image_u16_t** images_out,
++                            int* num_images_out);
++
+     bool generate_video(StableDiffusionGGML* sd,
+                         const sd_vid_gen_params_t* sd_vid_gen_params,
+                         sd_image_t** frames_out,
+diff --git a/src/pipeline/image.cpp b/src/pipeline/image.cpp
+index d3d25c8..b1106cf 100644
+--- a/src/pipeline/image.cpp
++++ b/src/pipeline/image.cpp
+@@ -536,24 +536,24 @@ namespace sd::pipeline {
+         return embeds;
+     }
+ 
+-    static sd_image_t* decode_image_outputs(StableDiffusionGGML* sd,
+-                                            const GenerationRequest& request,
+-                                            const std::vector<sd::Tensor<float>>& final_latents,
+-                                            int* num_images_out) {
++    static bool decode_image_tensors(StableDiffusionGGML* sd,
++                                     const GenerationRequest& request,
++                                     const std::vector<sd::Tensor<float>>& final_latents,
++                                     std::vector<sd::Tensor<float>>& decoded_images) {
++        decoded_images.clear();
+         if (final_latents.empty()) {
+             LOG_ERROR("no latent images to decode");
+-            return nullptr;
++            return false;
+         }
+         if (final_latents.size() > static_cast<size_t>(request.batch_count)) {
+             LOG_ERROR("expected at most %d latents, got %zu", request.batch_count, final_latents.size());
+-            return nullptr;
++            return false;
+         }
+         if (final_latents.size() < static_cast<size_t>(request.batch_count)) {
+             LOG_INFO("decoding %zu/%d latents", final_latents.size(), request.batch_count);
+         } else {
+             LOG_INFO("decoding %zu latents", final_latents.size());
+         }
+-        std::vector<sd::Tensor<float>> decoded_images;
+         int64_t t0     = ggml_time_ms();
+         bool cancelled = false;
+ 
+@@ -570,7 +570,7 @@ namespace sd::pipeline {
+                     LOG_ERROR("qwen image layered expected at least %d latent layers, got shape dim=%d",
+                               qwen_image_latent_layers,
+                               final_latents[i].dim());
+-                    return nullptr;
++                    return false;
+                 }
+                 for (int layer_index = 0; layer_index < qwen_image_latent_layers; layer_index++) {
+                     if (sd->get_cancel_flag() == SD_CANCEL_ALL) {
+@@ -583,7 +583,7 @@ namespace sd::pipeline {
+                     sd::Tensor<float> image = sd->decode_first_stage(layer_latent);
+                     if (image.empty()) {
+                         LOG_ERROR("decode_first_stage failed for latent %zu layer %d", i + 1, layer_index + 1);
+-                        return nullptr;
++                        return false;
+                     }
+                     decoded_images.push_back(std::move(image));
+                 }
+@@ -604,7 +604,7 @@ namespace sd::pipeline {
+                     sd::Tensor<float> image        = sd->decode_first_stage(frame_latent);
+                     if (image.empty()) {
+                         LOG_ERROR("decode_first_stage failed for AnimateDiff frame %d/%d", f + 1, n_frames);
+-                        return nullptr;
++                        return false;
+                     }
+                     decoded_images.push_back(std::move(image));
+                 }
+@@ -612,7 +612,7 @@ namespace sd::pipeline {
+                 sd::Tensor<float> image = sd->decode_first_stage(final_latents[i]);
+                 if (image.empty()) {
+                     LOG_ERROR("decode_first_stage failed for latent %" PRId64, i + 1);
+-                    return nullptr;
++                    return false;
+                 }
+                 decoded_images.push_back(std::move(image));
+             }
+@@ -624,9 +624,13 @@ namespace sd::pipeline {
+         LOG_INFO("decode_first_stage completed, taking %.2fs", (t4 - t0) * 1.0f / 1000);
+         if (decoded_images.empty()) {
+             LOG_ERROR(cancelled ? "cancelled before any latent images were decoded" : "no decoded images");
+-            return nullptr;
++            return false;
+         }
++        return true;
++    }
+ 
++    static sd_image_t* tensors_to_sd_images(const std::vector<sd::Tensor<float>>& decoded_images,
++                                            int* num_images_out) {
+         int image_count           = static_cast<int>(decoded_images.size());
+         sd_image_t* result_images = (sd_image_t*)calloc(image_count, sizeof(sd_image_t));
+         if (result_images == nullptr) {
+@@ -635,14 +639,50 @@ namespace sd::pipeline {
+         if (num_images_out != nullptr) {
+             *num_images_out = image_count;
+         }
+-
+         for (size_t i = 0; i < decoded_images.size(); i++) {
+             result_images[i] = tensor_to_sd_image(decoded_images[i]);
+         }
++        return result_images;
++    }
+ 
++    static sd_image_u16_t* tensors_to_sd_images_u16(const std::vector<sd::Tensor<float>>& decoded_images,
++                                                    int* num_images_out) {
++        int image_count               = static_cast<int>(decoded_images.size());
++        sd_image_u16_t* result_images = (sd_image_u16_t*)calloc(image_count, sizeof(sd_image_u16_t));
++        if (result_images == nullptr) {
++            return nullptr;
++        }
++        if (num_images_out != nullptr) {
++            *num_images_out = image_count;
++        }
++        for (size_t i = 0; i < decoded_images.size(); i++) {
++            result_images[i] = tensor_to_sd_image_u16(decoded_images[i]);
++        }
+         return result_images;
+     }
+ 
++    static sd_image_t* decode_image_outputs(StableDiffusionGGML* sd,
++                                            const GenerationRequest& request,
++                                            const std::vector<sd::Tensor<float>>& final_latents,
++                                            int* num_images_out) {
++        std::vector<sd::Tensor<float>> decoded_images;
++        if (!decode_image_tensors(sd, request, final_latents, decoded_images)) {
++            return nullptr;
++        }
++        return tensors_to_sd_images(decoded_images, num_images_out);
++    }
++
++    static sd_image_u16_t* decode_image_outputs_u16(StableDiffusionGGML* sd,
++                                                    const GenerationRequest& request,
++                                                    const std::vector<sd::Tensor<float>>& final_latents,
++                                                    int* num_images_out) {
++        std::vector<sd::Tensor<float>> decoded_images;
++        if (!decode_image_tensors(sd, request, final_latents, decoded_images)) {
++            return nullptr;
++        }
++        return tensors_to_sd_images_u16(decoded_images, num_images_out);
++    }
++
+     static sd::Tensor<float> upscale_hires_latent(StableDiffusionGGML* sd,
+                                                   const sd::Tensor<float>& latent,
+                                                   const GenerationRequest& request,
+@@ -780,13 +820,18 @@ namespace sd::pipeline {
+         return {};
+     }
+ 
+-    bool generate_image(StableDiffusionGGML* sd,
+-                        const sd_img_gen_params_t* sd_img_gen_params,
+-                        sd_image_t** images_out,
+-                        int* num_images_out) {
++    static bool generate_image_impl(StableDiffusionGGML* sd,
++                                    const sd_img_gen_params_t* sd_img_gen_params,
++                                    bool want_u16,
++                                    sd_image_t** images_out,
++                                    sd_image_u16_t** images_out_u16,
++                                    int* num_images_out) {
+         if (images_out != nullptr) {
+             *images_out = nullptr;
+         }
++        if (images_out_u16 != nullptr) {
++            *images_out_u16 = nullptr;
++        }
+         if (num_images_out != nullptr) {
+             *num_images_out = 0;
+         }
+@@ -1039,9 +1084,18 @@ namespace sd::pipeline {
+         }
+ 
+         int num_images = 0;
+-        auto result    = decode_image_outputs(sd, request, final_latents, &num_images);
+-        if (result == nullptr) {
+-            return false;
++        sd_image_t* result         = nullptr;
++        sd_image_u16_t* result_u16 = nullptr;
++        if (want_u16) {
++            result_u16 = decode_image_outputs_u16(sd, request, final_latents, &num_images);
++            if (result_u16 == nullptr) {
++                return false;
++            }
++        } else {
++            result = decode_image_outputs(sd, request, final_latents, &num_images);
++            if (result == nullptr) {
++                return false;
++            }
+         }
+ 
+         sd->lora_stat();
+@@ -1056,7 +1110,26 @@ namespace sd::pipeline {
+         } else {
+             free_sd_images(result, num_images);
+         }
++        if (images_out_u16 != nullptr) {
++            *images_out_u16 = result_u16;
++        } else {
++            free_sd_images_u16(result_u16, num_images);
++        }
+         return true;
+     }
+ 
++    bool generate_image(StableDiffusionGGML* sd,
++                        const sd_img_gen_params_t* sd_img_gen_params,
++                        sd_image_t** images_out,
++                        int* num_images_out) {
++        return generate_image_impl(sd, sd_img_gen_params, false, images_out, nullptr, num_images_out);
++    }
++
++    bool generate_image_u16(StableDiffusionGGML* sd,
++                            const sd_img_gen_params_t* sd_img_gen_params,
++                            sd_image_u16_t** images_out,
++                            int* num_images_out) {
++        return generate_image_impl(sd, sd_img_gen_params, true, nullptr, images_out, num_images_out);
++    }
++
+ }  // namespace sd::pipeline
+diff --git a/src/runtime/image_u16.cpp b/src/runtime/image_u16.cpp
+new file mode 100644
+index 0000000..9816b59
+--- /dev/null
++++ b/src/runtime/image_u16.cpp
+@@ -0,0 +1,58 @@
++#include "image_u16.h"
++
++#include <cstddef>
++
++namespace sd_hp {
++
++uint16_t float_to_u16(float value) noexcept {
++    // The first comparison is false for NaN, so NaN is defined here instead of
++    // relying on the undefined float-to-integer conversion.
++    if (!(value > 0.0f)) {
++        return 0;
++    }
++    if (value >= 1.0f) {
++        return 65535;
++    }
++    return static_cast<uint16_t>(value * 65535.0f + 0.5f);
++}
++
++bool frame_to_u16(const float* src,
++                  int width,
++                  int height,
++                  int channel,
++                  int frame_index,
++                  int frame_count,
++                  bool frames_before_channels,
++                  uint16_t* dst) noexcept {
++    if (src == nullptr || dst == nullptr || width <= 0 || height <= 0 ||
++        channel <= 0 || frame_count <= 0 || frame_index < 0 || frame_index >= frame_count) {
++        return false;
++    }
++
++    const std::size_t pixels   = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
++    const std::size_t channels = static_cast<std::size_t>(channel);
++
++    if (!frames_before_channels) {
++        // [w][h][c][frame]: channel planes are contiguous inside one frame.
++        const std::size_t frame_stride = pixels * channels;
++        const float* frame             = src + static_cast<std::size_t>(frame_index) * frame_stride;
++        for (std::size_t i = 0; i < pixels; ++i) {
++            for (std::size_t c = 0; c < channels; ++c) {
++                dst[i * channels + c] = float_to_u16(frame[i + pixels * c]);
++            }
++        }
++        return true;
++    }
++
++    // [w][h][frame][c]: one frame occupies `pixels` samples of every channel plane.
++    const std::size_t channel_stride = pixels * static_cast<std::size_t>(frame_count);
++    const float* frame               = src + static_cast<std::size_t>(frame_index) * pixels;
++    for (std::size_t i = 0; i < pixels; ++i) {
++        for (std::size_t c = 0; c < channels; ++c) {
++            dst[i * channels + c] = float_to_u16(frame[channel_stride * c + i]);
++        }
++    }
++    return true;
++}
++
++}  // namespace sd_hp
+diff --git a/src/runtime/image_u16.h b/src/runtime/image_u16.h
+new file mode 100644
+index 0000000..381d9b5
+--- /dev/null
++++ b/src/runtime/image_u16.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include <cstdint>
++
++namespace sd_hp {
++
++// Quantize a sample the VAE decoder produced in [0, 1] to 16 bits.
++// Non-finite input is defined: NaN and -inf map to 0, +inf maps to 65535.
++// This function never passes through an 8-bit value.
++uint16_t float_to_u16(float value) noexcept;
++
++// Convert one frame of a planar float image into interleaved uint16 samples.
++// Memory layout matches sd::Tensor<float>:
++//   frames_before_channels == false: [width][height][channel][frame]  (image tensors)
++//   frames_before_channels == true : [width][height][frame][channel]  (video tensors)
++// dst must hold width * height * channel samples.
++bool frame_to_u16(const float* src,
++                  int width,
++                  int height,
++                  int channel,
++                  int frame_index,
++                  int frame_count,
++                  bool frames_before_channels,
++                  uint16_t* dst) noexcept;
++
++}  // namespace sd_hp
+diff --git a/src/runtime/preprocessing.hpp b/src/runtime/preprocessing.hpp
+index ab4ca29..ffab8c0 100644
+--- a/src/runtime/preprocessing.hpp
++++ b/src/runtime/preprocessing.hpp
+@@ -5,6 +5,7 @@
+ #include <limits>
+ 
+ #include "core/ggml_tensor_utils.h"
++#include "runtime/image_u16.h"
+ 
+ #define M_PI_ 3.14159265358979323846f
+ 
+@@ -111,6 +112,26 @@ static inline void preprocessing_tensor_to_sd_image(const sd::Tensor<float>& ten
+     preprocessing_tensor_frame_to_sd_image(tensor, 0, image_data);
+ }
+ 
++// 16-bit counterpart. Reads the same float tensor directly; it never calls
++// preprocessing_float_to_u8(), so no 8-bit value exists on this path.
++static inline void preprocessing_tensor_frame_to_sd_image_u16(const sd::Tensor<float>& tensor,
++                                                              int frame_index,
++                                                              uint16_t* image_data) {
++    const auto& shape = tensor.shape();
++    GGML_ASSERT(shape.size() == 4 || shape.size() == 5);
++    GGML_ASSERT(image_data != nullptr);
++
++    const bool frames_before_channels = shape.size() == 5;
++    const int width                   = static_cast<int>(shape[0]);
++    const int height                  = static_cast<int>(shape[1]);
++    const int channel                 = static_cast<int>(shape[frames_before_channels ? 3 : 2]);
++    const int frames                  = static_cast<int>(shape[frames_before_channels ? 2 : 3]);
++    GGML_ASSERT(frame_index >= 0 && frame_index < frames);
++    const bool ok = sd_hp::frame_to_u16(tensor.data(), width, height, channel, frame_index, frames,
++                                        frames_before_channels, image_data);
++    GGML_ASSERT(ok);
++}
++
+ static inline sd::Tensor<float> gaussian_kernel_tensor(int kernel_size) {
+     sd::Tensor<float> kernel({kernel_size, kernel_size, 1, 1});
+     int ks_mid   = kernel_size / 2;
+diff --git a/src/stable-diffusion.cpp b/src/stable-diffusion.cpp
+index d476f92..716ebb5 100644
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -687,6 +687,30 @@ void free_sd_audio(sd_audio_t* audio) {
+     free(audio);
+ }
+ 
++SD_API bool sd_ctx_get_component_info(sd_ctx_t* sd_ctx, const char* key, sd_component_info_t* info) {
++    if (sd_ctx == nullptr || sd_ctx->sd == nullptr || key == nullptr || info == nullptr) return false;
++    std::unique_lock<std::recursive_mutex> lock(sd_ctx->sd->execution_mutex, std::try_to_lock);
++    if (!lock.owns_lock() || sd_ctx->sd->model_manager == nullptr) return false;
++    const auto value = sd_ctx->sd->model_manager->inspect_component(key);
++    *info = {value.supported, value.tensors, value.loaded_tensors, value.weight_bytes,
++             value.loaded_weight_bytes, value.host_buffer_bytes, value.device_buffer_bytes};
++    return true;
++}
++
++SD_API bool sd_ctx_load_component(sd_ctx_t* sd_ctx, const char* key) {
++    if (sd_ctx == nullptr || sd_ctx->sd == nullptr || key == nullptr) return false;
++    std::unique_lock<std::recursive_mutex> lock(sd_ctx->sd->execution_mutex, std::try_to_lock);
++    if (!lock.owns_lock() || sd_ctx->sd->model_manager == nullptr) return false;
++    return sd_ctx->sd->model_manager->load_component(key);
++}
++
++SD_API bool sd_ctx_release_component(sd_ctx_t* sd_ctx, const char* key) {
++    if (sd_ctx == nullptr || sd_ctx->sd == nullptr || key == nullptr) return false;
++    std::unique_lock<std::recursive_mutex> lock(sd_ctx->sd->execution_mutex, std::try_to_lock);
++    if (!lock.owns_lock() || sd_ctx->sd->model_manager == nullptr) return false;
++    return sd_ctx->sd->model_manager->release_component(key);
++}
++
+ SD_API bool sd_ctx_supports_image_generation(const sd_ctx_t* sd_ctx) {
+     if (sd_ctx == nullptr || sd_ctx->sd == nullptr) {
+         return false;
+@@ -762,6 +786,21 @@ SD_API bool generate_image(sd_ctx_t* sd_ctx,
+     return execution.ready && sd::pipeline::generate_image(sd_ctx->sd, params, images_out, num_images_out);
+ }
+ 
++SD_API bool generate_image_u16(sd_ctx_t* sd_ctx,
++                               const sd_img_gen_params_t* params,
++                               sd_image_u16_t** images_out,
++                               int* num_images_out) {
++    if (images_out != nullptr)
++        *images_out = nullptr;
++    if (num_images_out != nullptr)
++        *num_images_out = 0;
++    if (sd_ctx == nullptr || sd_ctx->sd == nullptr || params == nullptr) {
++        return false;
++    }
++    StableDiffusionGGML::ExecutionScope execution(*sd_ctx->sd);
++    return execution.ready && sd::pipeline::generate_image_u16(sd_ctx->sd, params, images_out, num_images_out);
++}
++
+ SD_API bool generate_video(sd_ctx_t* sd_ctx,
+                            const sd_vid_gen_params_t* sd_vid_gen_params,
+                            sd_image_t** frames_out,
+@@ -802,3 +841,18 @@ SD_API void free_sd_images(sd_image_t* result_images, int num_images) {
+ 
+     free(result_images);
+ }
++
++SD_API void free_sd_images_u16(sd_image_u16_t* result_images, int num_images) {
++    if (result_images == nullptr) {
++        return;
++    }
++
++    for (int i = 0; i < num_images; ++i) {
++        if (result_images[i].data != nullptr) {
++            free(result_images[i].data);
++            result_images[i].data = nullptr;
++        }
++    }
++
++    free(result_images);
++}

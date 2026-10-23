@@ -1,0 +1,15 @@
+{
+  "extend_left": 128,
+  "extend_right": 128,
+  "extend_top": 0,
+  "extend_bottom": 0,
+  "prompt": "",
+  "negative_prompt": "",
+  "steps": 16,
+  "cfg": 6,
+  "seed": -1,
+  "sampler": "euler",
+  "scheduler": "default",
+  "keep_original_pixels": true,
+  "output_format": "png"
+}

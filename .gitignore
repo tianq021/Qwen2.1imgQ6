@@ -1,0 +1,49 @@
+# 本地环境 / 依赖
+.venv/
+.tmp/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 模型与运行时（体积大，按 README 自行构建）
+models/
+runtime/
+downloads/
+
+# 私有数据：图库、输出、作品原图、日志
+data/
+outputs/
+图片/
+logs/
+
+# 内部记录 / 个人资料（只留本地，不进入仓库）
+MEMORY.md
+ENVIRONMENT.md
+environment.json
+models.json
+补充*.txt
+DSH_TASK*.md
+DSH_RESULT*.md
+上下文/
+DEPENDENCIES_PLAN.md
+DEPENDENCY_SELECTION.md
+WEB_PLAN.md
+LIMITS_TEST_PLAN.md
+RESUME_IMAGE_TOOLS.md
+Qwen_Atelier_*.md
+
+# 本机验收状态（哈希与证据绑定当前机器）
+configs/image-tools-verified.json
+
+# 测试产物（截图、浏览器缓存、极限测试大文件）
+tests/artifacts/
+
+# 上游源码（体积大；本地改动以 patches/ 形式保存）
+native/
+
+# 编辑器 / 临时文件
+.idea/
+.workbuddy/
+*.log
+*.tmp
+*.pending.png
