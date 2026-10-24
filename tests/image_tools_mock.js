@@ -124,7 +124,10 @@
       return state.modelStates[parts[3]];
     }
     if (path.indexOf('/image-tools/resources/') === 0) {
-      return {allowed:state.scenario !== 'resource-low',reason:'系统内存不足（mock）',can_cancel:true};
+      var mode = path.split('/').pop();
+      var low = state.scenario === 'resource-low';
+      if (mode === 'outpaint') return {allowed:true, reason:'', warning: low ? '系统内存不足（mock）' : '', can_cancel:true};
+      return {allowed:!low, reason:'系统内存不足（mock）', can_cancel:true};
     }
     if (path === '/image-tools/capabilities' && method === 'GET') {
       if (state.scenario === 'capability-fail') throw new Error('模拟能力接口失败：服务未就绪');
@@ -265,6 +268,8 @@
       original_height: input.height,
       requested_width: requestedWidth,
       requested_height: requestedHeight,
+      requested_margins: {left:left,right:right,top:top,bottom:bottom},
+      actual_margins: {left:left,right:width-input.width-left,top:top,bottom:height-input.height-top},
       alignment: ALIGNMENT,
       adjusted: width !== requestedWidth || height !== requestedHeight
     };

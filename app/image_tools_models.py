@@ -54,6 +54,9 @@ class ImageToolModels:
         snapshot = resource_snapshot(self.engine.pid)
         gpu, memory = snapshot.get('gpu') or {}, snapshot.get('memory') or {}
         pixels = (size[0] * size[1]) if size else 384 * 256
+        # Outpaint treats the RAM/VRAM estimate as a warning and still allows generation.
+        # Unknown readings, model integrity, battery and GPU contention stay blocking.
+        advisory = mode == 'outpaint' and not loading
         if mode == 'upscale':
             tile = params.get('tile_size', 128)
             vram = (.5 if loading else 1.0 if tile <= 128 else 2.2 if tile <= 256 else 4.5) * GIB
@@ -73,20 +76,25 @@ class ImageToolModels:
             ram = missing * 1.1 + 3 * GIB + (0 if loading else pixels * 1536)
             vram = (.5 * GIB) if loading else max(2 * GIB, 1.2 * GIB + pixels * 2300)
         available_ram, available_vram = memory.get('available'), gpu.get('free')
-        reasons = []
+        memory_reasons, other_reasons = [], []
         if available_ram is None or available_vram is None:
-            reasons.append('无法读取内存或显存，暂不加载')
+            other_reasons.append('无法读取内存或显存，暂不加载')
         else:
             if available_ram < ram:
-                reasons.append(f'系统内存可用 {available_ram/GIB:.1f} GiB，估计至少需要 {ram/GIB:.1f} GiB（含余量）')
+                memory_reasons.append(f'系统内存可用 {available_ram/GIB:.1f} GiB，估计至少需要 {ram/GIB:.1f} GiB（含余量）')
             if available_vram < vram:
-                reasons.append(f'显存可用 {available_vram/GIB:.1f} GiB，估计至少需要 {vram/GIB:.1f} GiB')
+                memory_reasons.append(f'显存可用 {available_vram/GIB:.1f} GiB，估计至少需要 {vram/GIB:.1f} GiB')
         if gpu.get('utilization', 0) > 85:
-            reasons.append('显卡繁忙，请等待当前任务结束')
-        return {'allowed': not reasons, 'reason': '；'.join(reasons), 'can_cancel': True,
+            other_reasons.append('显卡繁忙，请等待当前任务结束')
+        reasons = other_reasons + ([] if advisory else memory_reasons)
+        return {'allowed': not reasons, 'reason': '；'.join(reasons),
+                'warning': '；'.join(memory_reasons) if advisory else '',
+                'can_cancel': True,
                 'required_ram': int(ram), 'required_vram': int(vram),
                 'available_ram': available_ram, 'available_vram': available_vram,
-                'note': '按当前空闲资源保守估算，加载与执行前重新检查，不保证所有图片都能完成。'}
+                'note': '按当前空闲资源保守估算，加载与执行前重新检查，不保证所有图片都能完成。'
+                        + ('扩图的资源估算仅作提示，仍会尝试生成；OOM 或超时按任务失败处理。'
+                           if advisory and memory_reasons else '')}
 
     def require_resources(self, mode, params, size=None, loading=False):
         result = self.resources_for(mode, params, size, loading)

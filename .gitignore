@@ -47,3 +47,7 @@ native/
 *.log
 *.tmp
 *.pending.png
+
+# 本地交接包与实施说明（不入库）
+handoff-*/
+Qwen2.1imgQ6_*.md

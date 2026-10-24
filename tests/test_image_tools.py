@@ -364,9 +364,51 @@ class ImageToolTests(unittest.TestCase):
             small=self.tools.resources_for('outpaint',{},(384,256))
             large=self.tools.resources_for('outpaint',{},(3840,2176))
             self.assertTrue(small['allowed'])
-            self.assertFalse(large['allowed'])
+            self.assertEqual(small['warning'],'')
+            self.assertTrue(large['allowed'],'outpaint memory estimates are advisory')
+            self.assertTrue(large['warning'])
             for component in components.values():component['loaded_weight_bytes']=0
-            self.assertFalse(self.tools.resources_for('outpaint',{},(384,256))['allowed'])
+            unloaded=self.tools.resources_for('outpaint',{},(384,256))
+            self.assertTrue(unloaded['allowed'])
+            self.assertTrue(unloaded['warning'])
+
+    def test_outpaint_memory_estimate_is_advisory_only(self):
+        settings = self.app.state.store.settings()
+        for key in ('diffusion_model','text_encoder','vae','vision'):
+            path=self.root / (key+'.model');path.write_bytes(b'fixture');settings[key]=str(path)
+        self.app.state.store.save_settings(settings)
+        self.engine.loaded_settings=settings
+        components={key:{'weight_bytes':1024,'loaded_weight_bytes':1024} for key in ('diffusion_model','text_encoder','vae','vision')}
+        low={'gpu':{'free':7*1024**3,'utilization':0},'memory':{'available':2*1024**3}}
+        with patch('app.image_tools_models.resource_snapshot',return_value=low), \
+             patch.object(self.engine,'_engine_alive',return_value=(True,123)), \
+             patch.object(self.engine,'components_status',return_value=components):
+            small=self.tools.resources_for('outpaint',{},(384,256))
+            loading=self.tools.resources_for('outpaint',{},(384,256),loading=True)
+        self.assertTrue(small['allowed'])
+        self.assertEqual(small['reason'],'')
+        self.assertIn('系统内存',small['warning'])
+        self.assertIn('仅作提示',small['note'])
+        self.assertFalse(loading['allowed'],'manual model loading must stay conservative')
+        busy={'gpu':{'free':7*1024**3,'utilization':95},'memory':{'available':2*1024**3}}
+        with patch('app.image_tools_models.resource_snapshot',return_value=busy), \
+             patch.object(self.engine,'_engine_alive',return_value=(True,123)), \
+             patch.object(self.engine,'components_status',return_value=components):
+            blocked=self.tools.resources_for('outpaint',{},(384,256))
+        self.assertFalse(blocked['allowed'])
+        self.assertIn('显卡繁忙',blocked['reason'])
+        self.assertIn('系统内存',blocked['warning'])
+        with patch('app.image_tools_models.resource_snapshot',return_value={'gpu':None,'memory':{'available':None}}):
+            unknown=self.tools.resources_for('outpaint',{},(384,256))
+        self.assertFalse(unknown['allowed'])
+        self.assertEqual(unknown['warning'],'')
+        broken=dict(settings); broken['vae']=str(self.root/'missing.model'); self.app.state.store.save_settings(broken)
+        with patch('app.image_tools_models.resource_snapshot',return_value=low):
+            incomplete=self.tools.resources_for('outpaint',{},(384,256))
+        self.assertFalse(incomplete['allowed'])
+        self.assertIn('模型文件不完整',incomplete['reason'])
+        with patch('app.image_tools_models.resource_snapshot',return_value=low):
+            self.assertFalse(self.tools.resources_for('upscale',{})['allowed'])
 
     def test_cancel_manual_upscale_load_preserves_qwen_and_blocks_tasks(self):
         entered=threading.Event()

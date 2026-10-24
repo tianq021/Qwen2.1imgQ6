@@ -11,5 +11,8 @@
   "sampler": "euler",
   "scheduler": "default",
   "keep_original_pixels": true,
+  "seam_mode": "strict",
+  "feather_px": 32,
+  "tone_match": true,
   "output_format": "png"
 }

@@ -839,7 +839,53 @@ async function main() {
       assert.equal(await evaluate(`${q('#it-root [data-role="resource-cancel"]')}.hidden`),true);
     });
 
+    await step('资源不足仅提示，扩图仍可直接提交', async () => {
+      await mountScenario('stable','outpaint');
+      await pickFromGallery();
+      await fillOutpaintPrompt('extend');
+      await evaluate(`(()=>{const c=document.querySelector('#it-root [id$="confirm"]');c.checked=true;c.dispatchEvent(new Event('change',{bubbles:true}));return true})()`);
+      await evaluate(`MockHarness.state.scenario='resource-low'`);
+      await waitFor(`!${q('#it-root [data-role="start-job"]')}.disabled`,5000,'提交按钮可用');
+      await click('#it-root [data-role="start-job"]');
+      await waitFor(`MockHarness.state.jobs.length>0`,5000,'资源提示后仍提交');
+      const lowParams=await evaluate('MockHarness.state.jobs[0].params');
+      assert.equal(lowParams.force_resources,undefined);
+      const lowMessage=await evaluate(`${q('#it-root [data-role="resource-message"]')}.textContent`);
+      assert.match(lowMessage,/资源提示/);
+      return {lowParams, lowMessage};
+    });
+
     // ------------------------------------------------------------------ 汇总
+    await step('AI强化未验证：禁用且不提交伪任务', async () => {
+      await mountScenario('stable');
+      const state = await evaluate(`(()=>{const b=document.querySelector('[data-role="enhance"]');b.click();return {disabled:b.disabled,title:b.title,calls:MockHarness.countCalls('/image-tools/jobs','POST')}})()`);
+      assert.equal(state.disabled,true);
+      assert.match(state.title,/尚未完成本机推理验证/);
+      assert.equal(state.calls,0);
+      return state;
+    });
+    await step('无缝参数传递、实际边距与核心保护文案', async () => {
+      await mountScenario('completed-job','outpaint');
+      await pickFromGallery();
+      await fillOutpaintPrompt('extend');
+      await evaluate(`(()=>{const s=document.querySelector('[id$="seam_mode"]');s.value='feather';s.dispatchEvent(new Event('change',{bubbles:true}));return true})()`);
+      await waitFor(`${q('#it-root .it-preview-panel p.it-estimate')}.textContent.includes('对齐后实际扩展量')`);
+      await evaluate(`(()=>{const c=${q('#it-root .it-actions input[type=checkbox]')};c.checked=true;c.dispatchEvent(new Event('change',{bubbles:true}));return true})()`);
+      await click('#it-root [data-role="start-job"]');
+      await waitFor(`MockHarness.state.jobs.length>0`);
+      const params=await evaluate('MockHarness.state.jobs[0].params');
+      assert.equal(params.seam_mode,'feather');
+      assert.equal(params.feather_px,32);
+      assert.equal(params.tone_match,true);
+      await waitFor(`${q('#it-root .it-job-panel .it-badge')}.textContent.includes('已完成')`,12000);
+      await evaluate(`(()=>{const j=MockHarness.state.jobs[0];j.result.preservation={verified:true,different_pixels:0,scope:'core'};j.result.seam={warning:'需要人工检查',fallback:[]};j.result.strict_url='/api/image-tools/jobs/test/artifacts/strict';j.result.comparison_url='/api/image-tools/jobs/test/artifacts/comparison';return true})()`);
+      await click('#it-root [data-role="refresh-history"]');
+      await delay(300);
+      await evaluate(`document.querySelector('#it-root .it-history-item').click();true`);
+      await waitFor(`${q('#it-root .it-preservation')}.textContent.includes('原图核心像素')`);
+      await shot('feather-core-protected');
+      return params;
+    });
     const failed = steps.filter(step => !step.ok);
     const report = {
       generated_at: new Date().toISOString(),

@@ -19,6 +19,7 @@
 {
   "upscale": {"verified": true, "available": true, "reason": "", "models": [{"id": "realesrgan-anime-6b", "name": "RealESRGAN anime 6B", "scale": 4, "verified": true}]},
   "outpaint": {"verified": true, "available": true, "reason": "", "alignment": 32, "strict_preservation": true},
+  "enhance": {"verified": false, "available": false, "models": [], "reason": "AI 强化模型尚未完成本机加载、推理与质量验证"},
   "limits": {
     "max_input_bytes": 26214400,
     "max_input_pixels": 16000000,
@@ -62,18 +63,21 @@ upscale params：
 outpaint params：
 
 ```json
-{"extend_left":128,"extend_right":128,"extend_top":0,"extend_bottom":0,"prompt":"","negative_prompt":"","steps":16,"cfg":6,"seed":-1,"sampler":"euler","scheduler":"default","keep_original_pixels":true,"output_format":"png"}
+{"extend_left":128,"extend_right":128,"extend_top":0,"extend_bottom":0,"prompt":"","negative_prompt":"","steps":16,"cfg":6,"seed":-1,"sampler":"euler","scheduler":"default","keep_original_pixels":true,"seam_mode":"strict","feather_px":32,"tone_match":true,"output_format":"png"}
 ```
+
+`seam_mode` 仅为 `strict`（默认，原图区域逐像素为 0 差异）或 `feather`（只在与原图相接的过渡带内融合，核心像素仍必须为 0）；`feather_px` 仅允许 16/32/48；`tone_match` 只影响 feather，采样不足或校正使边界跳变更差时自动跳过。旧配置缺少这三个字段时按默认值补齐。
+扩图的内存/显存估算仅作提示（响应中的 `warning` 字段）：估计不足时仍然允许提交和执行；无法读取资源、模型文件不完整、显卡占用 >85% 与电池保护仍然拒绝。估算不足的失败按普通任务失败处理，不改写任何历史结果。
 
 扩图默认 16 步 / CFG 6 与 2026-10-23 真实小图实测一致，不是通用质量推荐；其他尺寸和照片需自行调整。限制：repeats=1..2，tile_size=64..384 且为 32 的倍数；扩展量为 0..4096 的非负整数且至少一边大于 0；提示词不能为空；扩图目标宽高不得小于 256。后端会再次验证，不依赖前端校验。
 
 `POST /image-tools/outpaint/preview`，body=`{input_id, params}`，返回：
 
 ```json
-{"width":768,"height":512,"offset_x":128,"offset_y":0,"original_width":512,"original_height":512,"requested_width":768,"requested_height":512,"alignment":32,"adjusted":false}
+{"width":768,"height":512,"offset_x":128,"offset_y":0,"original_width":512,"original_height":512,"requested_width":768,"requested_height":512,"alignment":32,"adjusted":false,"requested_margins":{"left":128,"right":128,"top":0,"bottom":0},"actual_margins":{"left":128,"right":128,"top":0,"bottom":0}}
 ```
 
-由后端向上对齐到 32，不裁切原图；多出的像素加到右侧/下侧。前端不自行决定最终几何。预览只要求至少一边扩展量大于 0，允许空提示词。
+由后端向上对齐到 32，不裁切原图；多出的像素加到右侧/下侧。前端不自行决定最终几何。`requested_margins` 是用户请求值，`actual_margins` 含对齐余数；界面必须同时显示，不能暗示四边对称。预览只要求至少一边扩展量大于 0，允许空提示词。
 
 `POST /image-tools/jobs`，body=`{task_type: "upscale"|"outpaint", input_id, params, content_confirmed: true}`，HTTP 202 返回 Job。扩图沿用现有内容确认文案，不增加新的内容规则。
 
@@ -97,10 +101,13 @@ status 仅为 queued/running/completed/failed/cancelled。运行中取消可能�
 completed 时 result：
 
 ```json
-{"image_id":"opaque-image-id","width":768,"height":512,"preview_url":"/api/images/opaque-image-id/file","download_url":"/api/images/opaque-image-id/file?download=true","manifest_url":"/api/image-tools/jobs/opaque-job-id/manifest","preservation":{"verified":true,"different_pixels":0}}
+{"image_id":"opaque-image-id","width":768,"height":512,"preview_url":"/api/images/opaque-image-id/file","download_url":"/api/images/opaque-image-id/file?download=true","manifest_url":"/api/image-tools/jobs/opaque-job-id/manifest","preservation":{"verified":true,"different_pixels":0,"scope":"core"},"seam":{"requested_mode":"feather","effective_mode":"feather","feather_px":32,"tone":{"applied":true,"offset_rgb":[-3,-2,-1]},"before":{"max_jump":18.2},"after":{"max_jump":2.4},"fallback":[],"warning":"接缝指标仅用于发现风险；构图、文字与纹理仍需人工检查。"},"strict_url":"/api/image-tools/jobs/opaque-job-id/artifacts/strict","comparison_url":"/api/image-tools/jobs/opaque-job-id/artifacts/comparison"}
 ```
 
-放大 result.preservation=null。只有完成且 result 存在时提供下载；不展示磁盘路径作为 URL，不显示模型路径/命令行等实现细节。失败可显示安全错误摘要，完整日志由后端保留。
+- `preservation.scope` 仅在 feather 生效时为 `core`（过渡带外差异 0）；strict 或回退到 strict 时不带该字段，表示整块原图差异为 0。
+- `seam.effective_mode` 可能因图片过小、色调校正回归或羽化使边界跳变变大而回退为 `strict`，原因写入 `seam.fallback`。指标只是风险提示，不能当作质量合格证明。
+- feather 任务额外写入 `strict.png` / `comparison.png`（左严格、右融合），仅在任务 completed 时通过 `/image-tools/jobs/{id}/artifacts/{strict|comparison}` 读取；图片加密进私密库时随之清理。
+- 放大 result.preservation=null，且没有 strict/comparison 对照。只有完成且 result 存在时提供下载；不展示磁盘路径作为 URL，不显示模型路径/命令行等实现细节。失败可显示安全错误摘要，完整日志由后端保留。
 
 ## 前端范围提醒
 
@@ -113,8 +120,8 @@ completed 时 result：
 ## 运行与清理
 
 - 放大使用独立 `sd-cli.exe -M upscale`；要求 Qwen 引擎已卸载，运行前检查显存空闲、显卡利用率与系统内存；失败、超时（30 分钟）、取消或电池保护都会结束自己启动的 CLI 进程，且不注册图库记录。
-- 扩图使用当前 Qwen 组合做“参考图扩展 → 原图像素逐像素回贴 → 校验”的流程；`keep_original_pixels` 固定为严格保护，原图区域差异必须为 0 才算验证通过。该流程不是遮罩局部重绘。
-- 每次任务写入 `outputs/{upscale|outpaint}/<job id>/`：输出 PNG、同名 JSON 运行快照、放大任务日志；快照含模型/引擎哈希、实际参数、输入输出尺寸、耗时与保护校验结果。
+- 扩图使用当前 Qwen 组合做“参考图扩展 → 原图像素回贴 → 可选过渡带融合 → 校验”的流程。strict 模式原图区域差异必须为 0；feather 模式只允许在已扩展边缘的 `feather_px` 过渡带内变化，核心区域差异必须为 0，未扩展边不参与融合。该流程不是遮罩局部重绘，也不是整图重绘。
+- 每次任务写入 `outputs/{upscale|outpaint}/<job id>/`：输出 PNG、同名 JSON 运行快照、放大任务日志；feather 任务另有 `strict.png`、`comparison.png`。快照含模型/引擎哈希（不含绝对路径）、实际参数、输入输出尺寸、耗时、保护校验与接缝诊断结果。
 - 输入原图副本保存在 `data/image-tools/`；图片加密进私密库时，与它匹配的精确副本和描述文件会随同清理，不在磁盘留下可直接打开的明文。
 
 
@@ -123,7 +130,7 @@ completed 时 result：
 - `GET /image-tools/models`：返回 `upscale` / `outpaint` 的 state、loaded、pid、operation、error。扩图另有 context_loaded、shared_with_generation；读取不会加载模型。
 - `POST /image-tools/models/{mode}/load`：body `{params:{...}}`；先检查本机验证、电源、操作互斥与加载预算，然后异步加载。返回 `{state:"loading",mode}`，轮询 models 查看真实状态。扩图复用 Qwen 上下文，加载四个组件权重；放大保留独立模型上下文。
 - `POST /image-tools/models/{mode}/release`：释放对应模型；加载期间用于取消并释放。任务运行/排队期间先取消任务，避免意外停止其他工作。扩图释放也影响生图的共享 Qwen。
-- `POST /image-tools/resources/{mode}`：body `{params:{...},input_id:null|id,loading:boolean}`；返回 allowed、reason、required_ram、required_vram、available_ram、available_vram（字节）、can_cancel。loading=true 只估算加载；否则按输入和目标画布预算。预算不足不加载模型，显示原因和取消入口。
+- `POST /image-tools/resources/{mode}`：body `{params:{...},input_id:null|id,loading:boolean}`；返回 allowed、reason、required_ram、required_vram、available_ram、available_vram（字节）、can_cancel，扩图另返回 warning。loading=true 只估算加载；否则按输入和目标画布预算。预算不足不加载模型，显示原因和取消入口；扩图的 warning 不阻止提交。
 - 预检查不代替后端准入：任务提交和执行、手动加载再次检查。资源充足允许两模型同时常驻，但推理仍用同一 operation_lock 排队。
 - 正式扩图/放大任务期间可用 RAM 低于 3 GiB 时紧急停止对应进程；这与普通取消不同。普通扩图取消保留模型并等待采样自然结束。
 - 放大常驻记录 `data/upscale-engine.json`；按实际解释器路径、PID、创建时间识别所有权，重启服务仅接管而不重复执行指令。

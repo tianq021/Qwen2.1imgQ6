@@ -138,6 +138,11 @@ class Vault:
                           (self.store.data / 'thumbs' / f"{item['id']}.webp", 'cache'),
                           (self.store.data / 'previews' / f"{item['id']}.png", 'cache'),
                           (self.store.data / 'trash' / f"{item['id']}{original.suffix}", 'master')]
+            # Seam comparisons belong to the same private output, not independent artwork.
+            if (original.name == 'output.png' and original.parent.parent == self.store.root / 'outputs' / 'outpaint'
+                    and re.fullmatch(r'[a-f0-9]{32}', original.parent.name)):
+                candidates.extend((original.parent / name, 'sidecar')
+                                  for name in ('strict.png', 'comparison.png'))
             for path, kind in candidates:
                 path = self._path(path)
                 if not path.is_file():

@@ -248,6 +248,7 @@
     panel.appendChild(row);
     this.ui.resourceMessage = node('p', 'it-hint');
     this.ui.resourceMessage.setAttribute('aria-live', 'polite');
+    this.ui.resourceMessage.setAttribute('data-role', 'resource-message');
     panel.appendChild(this.ui.resourceMessage);
     return panel;
   };
@@ -263,7 +264,9 @@
         self.ui.resourceCancel.hidden = false;
         throw new Error('资源检查未通过：' + reason);
       }
-      self.ui.resourceMessage.textContent = '资源检查通过；执行时会再次检查。';
+      self.ui.resourceMessage.textContent = result.warning
+        ? '资源提示：' + result.warning + '。仍会尝试生成，失败或超时按任务失败处理。'
+        : '资源检查通过；执行时会再次检查。';
       self.ui.resourceCancel.hidden = true;
       return result;
     });
@@ -426,7 +429,7 @@
     tile.appendChild(this.ui.tileSize);
     grid.appendChild(tile);
 
-    var repeatsHelp = '把放大后的结果再放大一次。1 次为 4×；2 次为 16×，像素数和显存占用都会大幅增加，更容易超限或变慢。';
+    var repeatsHelp = '1 次为基础 4×；2 次为再次放大到 16×，伪影风险高，像素与资源占用大增。再次放大不是 AI 强化。';
     var repeats = this.field('重复次数 repeats', 'repeats', repeatsHelp);
     this.ui.repeats = node('input', 'it-control');
     this.ui.repeats.type = 'number';
@@ -439,6 +442,13 @@
     repeats.appendChild(this.ui.repeats);
     grid.appendChild(repeats);
     this.ui.params.appendChild(grid);
+    this.ui.enhanceButton = node('button', 'it-btn', 'AI强化 · 待本机验证');
+    this.ui.enhanceButton.type = 'button';
+    this.ui.enhanceButton.disabled = true;
+    this.ui.enhanceButton.setAttribute('data-role', 'enhance');
+    this.ui.enhanceButton.title = 'VOSR 2.0 / SeedVR2 7B Sharp Q4_K_M 尚未完成本机推理验证';
+    this.ui.params.appendChild(this.ui.enhanceButton);
+    this.ui.params.appendChild(node('p', 'it-hint', 'AI强化尚不可用：候选模型未完成本机加载、性能与结构保真验证。基础放大仍可使用；不会用普通锐化代替 AI 推理。'));
     this.ui.params.appendChild(node(
       'p',
       'it-hint',
@@ -542,10 +552,34 @@
     this.ui.keepOriginal.id = this.fieldId('keep');
     keep.appendChild(this.ui.keepOriginal);
     var keepText = node('span');
-    keepText.appendChild(node('strong', null, '严格保留原图像素'));
-    keepText.appendChild(node('small', null, '初版只支持严格模式；边缘融合未实现，原图区域逐像素校验。'));
+    keepText.appendChild(node('strong', null, '保护原图'));
+    keepText.appendChild(node('small', null, '严格模式保护全部像素；无缝融合仅允许过渡带变化，核心像素不变。'));
     keep.appendChild(keepText);
     this.ui.params.appendChild(keep);
+    var seam = this.field('接缝模式');
+    this.ui.seamMode = node('select', 'it-control');
+    this.ui.seamMode.id = this.fieldId('seam_mode');
+    [['strict','严格保留（默认）'],['feather','无缝融合（实验性，需检查）']].forEach(function (entry) {
+      var option = node('option', null, entry[1]); option.value = entry[0]; self.ui.seamMode.appendChild(option);
+    });
+    seam.appendChild(this.ui.seamMode);
+    this.ui.params.appendChild(seam);
+    var feather = this.field('过渡带宽度');
+    this.ui.featherPx = node('select', 'it-control');
+    this.ui.featherPx.id = this.fieldId('feather_px');
+    [16,32,48].forEach(function (n) { var option = node('option',null,n+' px'); option.value=String(n); self.ui.featherPx.appendChild(option); });
+    feather.appendChild(this.ui.featherPx);
+    this.ui.params.appendChild(feather);
+    var tone = node('label','it-check');
+    this.ui.toneMatch = node('input'); this.ui.toneMatch.type='checkbox'; this.ui.toneMatch.checked=true;
+    this.ui.toneMatch.id = this.fieldId('tone_match');
+    tone.appendChild(this.ui.toneMatch); tone.appendChild(node('span',null,'局部色调匹配（仅无缝融合；异常时自动跳过）'));
+    this.ui.params.appendChild(tone);
+    this.ui.params.appendChild(node(
+      'p',
+      'it-hint',
+      '资源检查只作提示：内存/显存估计不足时仍可生成，失败或超时按任务失败处理；电池、模型缺失与显卡占用检查仍会阻止任务。'
+    ));
 
     var formats = node('div', 'it-static');
     formats.appendChild(node('span', 'it-static-key', '输出格式'));
@@ -737,6 +771,11 @@
     panel.appendChild(this.ui.resultMeta);
     this.ui.preservation = node('p', 'it-preservation');
     panel.appendChild(this.ui.preservation);
+    this.ui.seamWarning = node('p', 'it-warn');
+    panel.appendChild(this.ui.seamWarning);
+    this.ui.strictDownload = node('a', 'it-btn it-ghost', '使用严格保留结果');
+    this.ui.comparisonDownload = node('a', 'it-btn it-ghost', '查看对照（左严格 / 右融合）');
+    this.ui.strictDownload.hidden = this.ui.comparisonDownload.hidden = true;
 
     var downloads = node('div', 'it-btn-row it-tight');
     this.ui.downloadOriginal = node('a', 'it-btn it-ghost it-small', '下载原图');
@@ -749,6 +788,7 @@
     downloads.appendChild(this.ui.downloadOutput);
     downloads.appendChild(this.ui.downloadManifest);
     panel.appendChild(downloads);
+    panel.appendChild(this.ui.strictDownload); panel.appendChild(this.ui.comparisonDownload);
 
     this.ui.result = panel;
     return panel;
@@ -998,6 +1038,9 @@
       this.ui.cfg.value = String(isNumeric(params.cfg) ? params.cfg : 1);
       this.ui.seed.value = String(toInt(params.seed, -1));
       this.ui.keepOriginal.checked = true;
+      this.ui.seamMode.value = params.seam_mode === 'feather' ? 'feather' : 'strict';
+      this.ui.featherPx.value = String([16,32,48].indexOf(params.feather_px) >= 0 ? params.feather_px : 32);
+      this.ui.toneMatch.checked = params.tone_match !== false;
       this.previewKey = null;
       this.previewData = null;
       if (this.ui.previewState) this.ui.previewState.textContent = this.input ? '等待预览' : '等待图片';
@@ -1032,6 +1075,9 @@
       cfg: Number.isFinite(cfgValue) ? cfgValue : 1,
       seed: toInt(this.ui.seed.value, -1),
       keep_original_pixels: true,
+      seam_mode: this.ui.seamMode.value,
+      feather_px: toInt(this.ui.featherPx.value,32),
+      tone_match: this.ui.toneMatch.checked,
       output_format: 'png'
     };
   };
@@ -1354,6 +1400,11 @@
     if (data.adjusted === true) {
       lines.push('实际尺寸已按对齐要求调整：请求 ' +
         fmtDims(data.requested_width, data.requested_height) + ' → 最终 ' + fmtDims(width, height));
+    }
+    if (data.requested_margins && data.actual_margins) {
+      [['请求扩展量',data.requested_margins],['对齐后实际扩展量',data.actual_margins]].forEach(function (entry) {
+        var m=entry[1]; lines.push(entry[0]+'：左 '+m.left+' / 右 '+m.right+' / 上 '+m.top+' / 下 '+m.bottom+' px');
+      });
     }
     var targetPixels = width * height;
     if (targetPixels <= 2_500_000) {
@@ -1878,6 +1929,8 @@
   ImageTools.prototype.renderResult = function () {
     var self = this;
     var job = this.job;
+    this.ui.seamWarning.textContent = '';
+    this.clearDownload(this.ui.strictDownload); this.clearDownload(this.ui.comparisonDownload);
     if (!job || job.status !== 'completed' || !job.result) {
       this.ui.result.hidden = true;
       this.ui.resultInputImg.removeAttribute('src');
@@ -1914,7 +1967,9 @@
       // 严格判定：必须是数字 0，null / 空字符串 / 缺字段都不算"已保护"。
       var hasDiff = typeof diff === 'number' && Number.isFinite(diff);
       if (preserve && preserve.verified === true && hasDiff && diff === 0) {
-        this.ui.preservation.textContent = '原图像素已保护（差异像素 0，服务端校验通过）。';
+        this.ui.preservation.textContent = preserve.scope === 'core'
+          ? '原图核心像素已保护（差异像素 0）；过渡带允许变化，不代表整张原图像素不变。'
+          : '原图像素已保护（差异像素 0，服务端校验通过）。';
         this.ui.preservation.className = 'it-preservation it-preservation-ok';
       } else if (preserve && preserve.verified === true && hasDiff && diff > 0) {
         this.ui.preservation.textContent = '原图像素未通过保护校验：差异像素 ' + diff + '。';
@@ -1932,6 +1987,12 @@
       this.ui.preservation.textContent = '';
       this.ui.preservation.className = 'it-preservation';
     }
+    if (result.seam) {
+      this.ui.seamWarning.textContent = (result.seam.warning || '') +
+        (result.seam.fallback && result.seam.fallback.length ? ' 已触发安全回退，原因见运行记录。' : '');
+    }
+    this.applyDownload(this.ui.strictDownload,safeDownloadUrl(result.strict_url));
+    this.applyDownload(this.ui.comparisonDownload,safeDownloadUrl(result.comparison_url));
     this.ui.result.hidden = false;
   };
 

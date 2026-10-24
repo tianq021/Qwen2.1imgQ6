@@ -23,6 +23,7 @@ from .storage import ROOT, atomic_json, sha256
 from .png16 import read_header
 from .resources import resource_snapshot
 from .image_tools_models import ImageToolModels
+from .seam_blend import blend_outpaint_seams, margins, verify_core
 
 MODEL_ID = 'realesrgan-anime-6b'
 MODEL_REL = 'models/upscalers/RealESRGAN_x4plus_anime_6B.pth'
@@ -67,6 +68,9 @@ class OutpaintParams(BaseModel):
     sampler: Literal['euler', 'euler_a', 'heun', 'dpm++2m'] = 'euler'
     scheduler: Literal['default', 'simple', 'discrete', 'karras'] = 'default'
     keep_original_pixels: Literal[True] = True
+    seam_mode: Literal['strict', 'feather'] = 'strict'
+    feather_px: Literal[16, 32, 48] = 32
+    tone_match: bool = True
     output_format: Literal['png'] = 'png'
 
 
@@ -113,6 +117,8 @@ def image8(raw):
 def geometry(size, params):
     width, height = size
     left, right, top, bottom = (params['extend_' + k] for k in ('left', 'right', 'top', 'bottom'))
+    if any(type(v) is not int for v in (width, height, left, right, top, bottom)) or min(width,height) < 1 or min(left,right,top,bottom) < 0:
+        raise ValueError('画布尺寸与扩展量必须为有效整数')
     if not any((left, right, top, bottom)):
         raise ValueError('至少扩展一个方向')
     requested = (width + left + right, height + top + bottom)
@@ -120,7 +126,9 @@ def geometry(size, params):
     check_size(final, 'outpaint')
     return dict(width=final[0], height=final[1], offset_x=left, offset_y=top,
                 original_width=width, original_height=height, requested_width=requested[0],
-                requested_height=requested[1], alignment=32, adjusted=final != requested)
+                requested_height=requested[1], alignment=32, adjusted=final != requested,
+                requested_margins=dict(left=left, right=right, top=top, bottom=bottom),
+                actual_margins=dict(left=left, right=final[0]-width-left, top=top, bottom=final[1]-height-top))
 
 
 def check_size(size, mode='upscale'):
@@ -249,6 +257,8 @@ class ImageTools(ImageToolModels):
                             models=[dict(id=MODEL_ID, name='RealESRGAN anime 6B', scale=4, verified=True)] if up_ok else []),
             'outpaint': dict(verified=out_ok, available=bool(out_ok and not blocked and not busy),
                              reason=reason or ('' if out_ok else '当前模型组合尚未通过扩图实测'), alignment=32, strict_preservation=True),
+            'enhance': dict(verified=False, available=False, models=[],
+                            reason='VOSR 2.0 / SeedVR2 7B Sharp Q4_K_M 尚未完成本机加载、推理和质量验证；基础放大仍可独立使用'),
             'limits': LIMITS, 'output_bit_depths': [8]}
 
     def defaults(self, mode, value=None):
@@ -365,7 +375,7 @@ class ImageTools(ImageToolModels):
         except Exception:
             directory = self.store.root / 'outputs' / job['task_type'] / job['id']
             if not job.get('image_ids'):
-                for name in ('output.pending.png', 'output.png', 'output.json'):
+                for name in ('output.pending.png', 'output.png', 'output.json', 'strict.png', 'comparison.png'):
                     (directory / name).unlink(missing_ok=True)
             raise
 
@@ -395,12 +405,26 @@ class ImageTools(ImageToolModels):
         scratch_root.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='image-tool-', dir=scratch_root) as temp:
             scratch = Path(temp)
+            seam_info, protection_mask = None, None
             original.save(scratch / 'input.png')
             if mode == 'upscale':
                 candidate, execution = self.run_upscale(job, scratch, directory)
             else:
                 candidate, execution = self.run_outpaint(job, original, canvas)
-                candidate = compose_preserved(original, candidate, canvas)
+                # Reject malformed native results before any comparison artifact is published.
+                if candidate.size != expected or candidate.mode not in ('RGB', 'RGBA'):
+                    raise ValueError('引擎输出尺寸或通道与预期不符')
+                candidate, _ = flatten_alpha(candidate)
+                strict = compose_preserved(original, candidate, canvas)
+                candidate, seam_info, protection_mask = blend_outpaint_seams(original, candidate, canvas, params)
+                if params.get('seam_mode') == 'feather':
+                    strict.save(directory / 'strict.png')
+                    # Identical crop and scale for a strict / blended comparison; no extra inference.
+                    a, b = strict.copy(), candidate.copy()
+                    a.thumbnail((768,768)); b.thumbnail((768,768))
+                    comparison = Image.new('RGB',(a.width+b.width,a.height))
+                    comparison.paste(a,(0,0)); comparison.paste(b,(a.width,0))
+                    comparison.save(directory / 'comparison.png')
             if candidate.size != expected:
                 raise ValueError('引擎输出尺寸与预期不符')
             if self.cancelled(job):
@@ -409,7 +433,7 @@ class ImageTools(ImageToolModels):
                           created=job['created'], started=job['started'], finished=time.time(),
                           params=params, input=record, alpha=alpha, execution=execution, canvas=canvas,
                           output_size=list(candidate.size), output_bit_depth=8,
-                          status='completed', preservation=None)
+                          status='completed', preservation=None, seam=seam_info)
             pending = directory / 'output.pending.png'
             candidate.save(pending, format='PNG')
             with Image.open(pending) as saved:
@@ -417,7 +441,8 @@ class ImageTools(ImageToolModels):
                 if saved.size != expected:
                     raise ValueError('保存后的输出尺寸不符')
                 if canvas:
-                    config['preservation'] = verify_preserved(original, saved, canvas)
+                    config['preservation'] = (verify_core(original, saved, canvas, protection_mask)
+                                              if seam_info['effective_mode'] == 'feather' else verify_preserved(original, saved, canvas))
             if self.cancelled(job):
                 raise InterruptedError('已取消')
             metadata = PngImagePlugin.PngInfo()
@@ -426,7 +451,10 @@ class ImageTools(ImageToolModels):
             with Image.open(pending) as saved:
                 saved.load()
                 if canvas:
-                    verify_preserved(original, saved, canvas)
+                    if seam_info['effective_mode'] == 'feather':
+                        verify_core(original, saved, canvas, protection_mask)
+                    else:
+                        verify_preserved(original, saved, canvas)
             with self.engine.lock:
                 if self.cancelled(job):
                     raise InterruptedError('已取消')
@@ -439,7 +467,10 @@ class ImageTools(ImageToolModels):
                 job['completed_images'] = 1
                 job['result'] = dict(image_id=identity, width=candidate.width, height=candidate.height,
                                      preview_url=f'/api/images/{identity}/file', download_url=f'/api/images/{identity}/file?download=true',
-                                     manifest_url=f'/api/image-tools/jobs/{job["id"]}/manifest', preservation=config['preservation'])
+                                     manifest_url=f'/api/image-tools/jobs/{job["id"]}/manifest', preservation=config['preservation'], seam=seam_info)
+                if canvas and params.get('seam_mode') == 'feather':
+                    job['result']['strict_url'] = f'/api/image-tools/jobs/{job["id"]}/artifacts/strict'
+                    job['result']['comparison_url'] = f'/api/image-tools/jobs/{job["id"]}/artifacts/comparison'
                 job.update(status='completed', stage='处理完成', progress=1)
 
     def run_upscale(self, job, scratch, directory):
@@ -471,9 +502,12 @@ class ImageTools(ImageToolModels):
         board.paste(original, (canvas['offset_x'], canvas['offset_y']))
         stream = io.BytesIO()
         board.save(stream, format='PNG')
-        prompt = (f'Remove both gray padding bars completely and replace every gray padding pixel with a natural continuation of the scene. '
-                  f'The final image must have no gray bars, no border, no frame. Extend the sky and ground all the way to the outer edges. '
-                  f'Keep the original scene at its exact location. '
+        directions = ', '.join(side for side, amount in margins(canvas).items() if amount > 0)
+        prompt = (f'Replace all gray padding with a natural continuation toward: {directions}. '
+                  f'Preserve the subject, composition, camera viewpoint, perspective, lighting direction, depth of field, '
+                  f'color temperature and materials. Continue boundary texture, blur and illumination smoothly. '
+                  f'Do not add unnecessary subjects, objects, text, repeated elements, borders or frames. '
+                  f'Keep the original scene at its exact location and scale. '
                   f'The original occupies x={canvas["offset_x"]}, y={canvas["offset_y"]}, '
                   f'width={original.width}, height={original.height}. Fill only the new border naturally. '
                   + params['prompt'])
@@ -520,7 +554,9 @@ class ImageTools(ImageToolModels):
         execution = dict(native_request=body | {'ref_images': ['expanded canvas from input SHA256']},
                          server_sha256=self.digest(ROOT / 'runtime/stable-diffusion.cpp/sd-server.exe'),
                          settings_fingerprint=fingerprint(settings), seconds=time.monotonic()-start,
-                         models=self.engine.model_hashes(settings), method='reference-edit-then-exact-composite')
+                         models={key: {k:v for k,v in item.items() if k != 'path'} | {'name':Path(item['path']).name}
+                                 for key,item in self.engine.model_hashes(settings).items()},
+                         method='reference-edit-then-exact-composite')
         return candidate, execution
 
 
@@ -613,5 +649,17 @@ def image_tool_routes(store, engine):
         if not path.is_file():
             raise KeyError('运行记录不存在')
         return FileResponse(path, media_type='application/json', filename=f'{identity}.run.json')
+
+    @router.get('/jobs/{identity}/artifacts/{kind}')
+    def artifact(identity: str, kind: Literal['strict', 'comparison']):
+        job = visible_job(identity)
+        if job['status'] != 'completed' or not job.get('result'):
+            raise ValueError('任务尚未成功完成')
+        # store.file enforces current gallery visibility, including private/deleted records.
+        final = store.file(job['result']['image_id'])
+        path = final.parent / (kind + '.png')
+        if not path.is_file():
+            raise KeyError('此任务没有该对照图')
+        return FileResponse(path, media_type='image/png', filename=f'{identity}-{kind}.png')
 
     return router, tools
