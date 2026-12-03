@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param([switch]$DryRun)
 
 $ErrorActionPreference = 'Stop'
@@ -24,7 +24,7 @@ function Get-ProcessInfo([int]$ProcessId) {
     return Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction SilentlyContinue
 }
 
-$port = 7860
+$port = 17860
 $urlFile = Join-Path $root 'data\server-url.txt'
 if (Test-Path -LiteralPath $urlFile) {
     $text = Get-Content -LiteralPath $urlFile -Raw -ErrorAction SilentlyContinue

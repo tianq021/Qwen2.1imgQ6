@@ -6,7 +6,7 @@
   <meta name="description" content="Qwen Image 本地创作工作台。管理模型、生成图片，保存每一次灵感。">
   <title>Qwen Atelier · 本地创作工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%23988afa'/%3E%3Cpath d='M10 27V13h8l-8 14h20V13h-8l8 14' fill='none' stroke='%23181624' stroke-width='3'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/image-tools.css"><script defer src="/static/image-tools.js"></script><script defer src="/static/app.js"></script>
+  <link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/image-tools.css"><script defer src="/static/image-tools.js"></script><script defer src="/static/video.js"></script><script defer src="/static/blindbox.js"></script><script defer src="/static/app.js"></script>
 </head>
 <body>
 <div class="app-shell">
@@ -14,6 +14,8 @@
     <a class="brand" href="#studio" aria-label="Qwen Atelier 首页"><span class="brand-icon">✳</span><span>QWEN<span class="brand-sub">A T E L I E R</span></span></a>
     <nav aria-label="主导航">
       <button class="nav-item active" data-view="studio"><span>✦</span> 创作工作台</button>
+      <button type="button" class="nav-item" data-view="video" title="视频工作台"><span aria-hidden="true">▶</span> 视频工作台</button>
+      <button type="button" class="nav-item" data-view="blindbox" title="怪图盲盒机"><span aria-hidden="true">◈</span> 怪图盲盒机</button>
       <button class="nav-item" data-view="upscale"><span>↗</span> AI 放大</button>
       <button class="nav-item" data-view="outpaint"><span>▣</span> AI 扩图</button>
       <button class="nav-item" data-view="gallery"><span>▦</span> 我的图库 <b id="gallery-count">—</b></button>
@@ -31,7 +33,82 @@
   </aside>
   <main>
     <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> <strong id="page-title">创作工作台</strong></div><div class="top-actions"><span id="connection" class="chip"><i class="status-dot"></i> 本地连接</span><button id="theme-toggle" class="icon-button" title="切换明暗主题" aria-label="切换明暗主题">☼</button></div></header>
+    <section id="view-blindbox" class="view" aria-label="怪图盲盒机">
+      <div class="panel blindbox-machine">
+        <p id="blindbox-engine" class="small muted">正在读取引擎状态…</p>
+        <div id="blindbox-controls">
+          <fieldset class="blindbox-quality">
+            <legend class="small muted">出图尺寸</legend>
+            <label><input type="radio" name="blindbox-quality" value="fast" checked> 快速 512</label>
+            <label><input type="radio" name="blindbox-quality" value="hd"> 清晰 768</label>
+          </fieldset>
+          <button id="blindbox-spin" class="button primary" type="button">开盲盒</button>
+        </div>
+        <p id="blindbox-status" role="status" aria-live="polite">首盒会先加载模型。</p>
+        <progress id="blindbox-progress" class="hidden" max="1" aria-label="出图进度"></progress>
+        <button id="blindbox-retry" class="button subtle hidden" type="button">重新连接任务</button>
+        <article id="blindbox-result" class="blindbox-result hidden">
+          <img id="blindbox-result-img" alt="盲盒成图">
+          <div>
+            <span class="blindbox-rarity" id="blindbox-result-rarity"></span>
+            <p id="blindbox-result-prompt"></p>
+            <p class="small muted" id="blindbox-result-meta"></p>
+            <a class="text-button" id="blindbox-original" target="_blank" rel="noopener">看大图</a>
+          </div>
+        </article>
+      </div>
+      <section class="blindbox-album" aria-labelledby="blindbox-album-title">
+        <div class="section-title"><h2 id="blindbox-album-title">盲盒收藏</h2><span class="small muted" id="blindbox-count"></span></div>
+        <p class="muted" id="blindbox-album-status" role="status">正在读取收藏…</p>
+        <button id="blindbox-album-retry" class="button subtle hidden" type="button">重新读取收藏</button>
+        <div id="blindbox-album-grid" class="blindbox-grid"></div>
+      </section>
+      <dialog class="small-dialog blindbox-dialog" id="blindbox-detail" aria-labelledby="blindbox-detail-rarity">
+        <img id="blindbox-detail-img" alt="盲盒藏品">
+        <h2 class="blindbox-rarity" id="blindbox-detail-rarity"></h2>
+        <p id="blindbox-detail-prompt"></p>
+        <p id="blindbox-detail-meta"></p>
+        <form method="dialog"><button class="button subtle">关闭</button></form>
+      </dialog>
+    </section>
     <section id="view-upscale" class="view"><div id="upscale-tools"></div></section>
+    <section id="view-video" class="view">
+      <div class="studio-grid">
+        <form id="wan-form" class="panel composer">
+          <div class="panel-heading"><h2>视频设置</h2><span class="tiny-tag">WAN 2.2 · 5B</span></div>
+          <div class="wan-controls"><button type="button" id="wan-preload" class="button subtle" disabled>预加载视频模型</button><button type="button" id="wan-unload" class="text-button" disabled>卸载视频模型</button></div>
+          <p id="wan-model" class="small muted" role="status">正在连接视频服务…</p>
+          <label class="check-row"><input id="wan-auto" type="checkbox"> 进入视频工作台时自动预加载</label>
+          <label class="field-label" for="wan-mode">生成方式</label>
+          <select id="wan-mode" name="mode"><option value="text">文生视频</option><option value="image">图生视频</option></select>
+          <label id="wan-reference" class="field-label hidden">首帧参考图 · 最大 16 MiB<input id="wan-image" type="file" accept="image/png,image/jpeg,image/webp"></label>
+          <label class="field-label" for="wan-prompt">画面与运动</label>
+          <textarea id="wan-prompt" name="prompt" required rows="4" maxlength="4000" placeholder="描述主体怎么动、镜头怎么走…"></textarea>
+          <label class="field-label" for="wan-preset">画幅预设</label><select id="wan-preset" name="preset"></select>
+          <div class="wan-fields">
+            <label>帧数<input id="wan-frames" name="frames" type="number" min="5" max="121" step="4" required></label>
+            <label>帧率 FPS<input id="wan-fps" name="fps" type="number" min="1" max="30" required></label>
+          </div>
+          <small class="muted" id="wan-duration"></small>
+          <details class="advanced"><summary>采样设置</summary>
+            <div class="wan-fields">
+              <label>步数<input name="steps" id="wan-steps" type="number" min="1" max="40" required></label>
+              <label>随机种子<input name="seed" type="number" min="0" max="9007199254740991" placeholder="随机"></label>
+            </div>
+            <label class="field-label" for="wan-negative">负向提示词</label><textarea id="wan-negative" name="negative" rows="3" maxlength="4000"></textarea>
+            <small id="wan-sampler" class="muted"></small>
+          </details>
+          <div class="wan-controls"><button id="wan-submit" class="button primary" disabled>生成视频</button><button type="button" id="wan-cancel" class="button subtle hidden">取消生成</button></div>
+          <p class="small" role="alert" id="wan-error"></p><button type="button" id="wan-reconnect" class="text-button hidden">重新连接视频服务</button>
+        </form>
+        <div class="panel composer">
+          <div class="panel-heading"><h2>视频预览</h2><a id="wan-download" class="text-button hidden" download>下载 MP4 ↓</a></div>
+          <div class="wan-screen"><span id="wan-empty" class="muted">生成的视频会显示在这里</span><video class="hidden" id="wan-player" controls playsinline preload="metadata"></video></div>
+          <p id="wan-status" role="status" class="small"></p><progress class="hidden" id="wan-progress"></progress>
+          <div class="section-title"><h2>最近视频</h2></div><div id="wan-history" class="wan-history"></div>
+        </div>
+      </div>
+    </section>
     <section id="view-outpaint" class="view"><div id="outpaint-tools"></div></section>
     <section id="view-studio" class="view active">
 

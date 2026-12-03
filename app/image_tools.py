@@ -23,10 +23,16 @@ from .storage import ROOT, atomic_json, sha256
 from .png16 import read_header
 from .resources import resource_snapshot
 from .image_tools_models import ImageToolModels
-from .seam_blend import blend_outpaint_seams, margins, verify_core
+from .seam_blend import blend_outpaint_seams, verify_core
+from .engine import extra_tokens
 
 MODEL_ID = 'realesrgan-anime-6b'
 MODEL_REL = 'models/upscalers/RealESRGAN_x4plus_anime_6B.pth'
+OUTPAINT_ADAPTER = 'qwen-image-2.1-outpaint-v2'
+OUTPAINT_FILE = OUTPAINT_ADAPTER + '.safetensors'
+OUTPAINT_SHA256 = '3611a5ccae5f790405eeacf1dfb2c89285c1e4f2987b9abc88cd0161a60eca28'
+OUTPAINT_TRIGGER = ('Outpaint the image: replace the solid gray areas with a seamless continuation '
+                    'of the scene, keeping the existing picture unchanged.')
 TASK_TIMEOUT_SECONDS = 1800
 LIMITS = dict(
     max_input_bytes=25 * 1024**2, max_input_pixels=16_000_000,
@@ -62,11 +68,11 @@ class OutpaintParams(BaseModel):
     extend_bottom: int = Field(default=0, ge=0, le=4096)
     prompt: str = Field(default='', max_length=12000)
     negative_prompt: str = Field(default='', max_length=4000)
-    steps: int = Field(default=16, ge=1, le=100)
-    cfg: float = Field(default=6, ge=1, le=20)
+    steps: int = Field(default=25, ge=1, le=100)
+    cfg: float = Field(default=1, ge=1, le=20)
     seed: int = Field(default=-1, ge=-1, le=2**53 - 16)
     sampler: Literal['euler', 'euler_a', 'heun', 'dpm++2m'] = 'euler'
-    scheduler: Literal['default', 'simple', 'discrete', 'karras'] = 'default'
+    scheduler: Literal['default', 'simple', 'discrete', 'karras'] = 'simple'
     keep_original_pixels: Literal[True] = True
     seam_mode: Literal['strict', 'feather'] = 'strict'
     feather_px: Literal[16, 32, 48] = 32
@@ -236,6 +242,13 @@ class ImageTools(ImageToolModels):
         except (OSError, ValueError):
             return {}
 
+    def outpaint_weight(self, settings):
+        args = extra_tokens(settings.get('extra_args'))
+        for index in range(len(args) - 1):
+            if args[index] == '--lora-model-dir':
+                return Path(args[index + 1]) / OUTPAINT_FILE
+        return Path(settings['diffusion_model']).parent.parent / 'loras' / OUTPAINT_FILE
+
     def capabilities(self):
         evidence = self.evidence()
         model, cli, server = ROOT / MODEL_REL, ROOT / 'runtime/stable-diffusion.cpp/sd-cli.exe', ROOT / 'runtime/stable-diffusion.cpp/sd-server.exe'
@@ -245,7 +258,9 @@ class ImageTools(ImageToolModels):
                      and upscale.get('cli_sha256') == self.digest(cli)
                      and upscale.get('resident_verified') is True
                      and upscale.get('library_sha256') == self.digest(ROOT / 'runtime/stable-diffusion.cpp/stable-diffusion.dll'))
-        out_ok = bool(server.is_file() and outpaint.get('verified') is True
+        weight = self.outpaint_weight(self.store.settings())
+        out_ok = bool(weight.is_file() and outpaint.get('adapter_sha256') == OUTPAINT_SHA256
+                      and self.digest(weight) == OUTPAINT_SHA256 and server.is_file() and outpaint.get('verified') is True
                       and outpaint.get('settings_fingerprint') == fingerprint(self.store.settings())
                       and outpaint.get('server_sha256') == self.digest(server))
         blocked = self.engine.power_blocked or self.engine.power_stopping or self.engine.stopping.is_set() or self.engine.draining or self.engine.resume_lost
@@ -255,7 +270,7 @@ class ImageTools(ImageToolModels):
             'upscale': dict(verified=up_ok, available=bool(up_ok and not blocked and not busy),
                             reason=reason or ('' if up_ok else '待本机常驻放大验证'),
                             models=[dict(id=MODEL_ID, name='RealESRGAN anime 6B', scale=4, verified=True)] if up_ok else []),
-            'outpaint': dict(verified=out_ok, available=bool(out_ok and not blocked and not busy),
+            'outpaint': dict(adapter=OUTPAINT_ADAPTER, verified=out_ok, available=bool(out_ok and not blocked and not busy),
                              reason=reason or ('' if out_ok else '当前模型组合尚未通过扩图实测'), alignment=32, strict_preservation=True),
             'enhance': dict(verified=False, available=False, models=[],
                             reason='VOSR 2.0 / SeedVR2 7B Sharp Q4_K_M 尚未完成本机加载、推理和质量验证；基础放大仍可独立使用'),
@@ -502,24 +517,26 @@ class ImageTools(ImageToolModels):
         board.paste(original, (canvas['offset_x'], canvas['offset_y']))
         stream = io.BytesIO()
         board.save(stream, format='PNG')
-        directions = ', '.join(side for side, amount in margins(canvas).items() if amount > 0)
-        prompt = (f'Replace all gray padding with a natural continuation toward: {directions}. '
-                  f'Preserve the subject, composition, camera viewpoint, perspective, lighting direction, depth of field, '
-                  f'color temperature and materials. Continue boundary texture, blur and illumination smoothly. '
-                  f'Do not add unnecessary subjects, objects, text, repeated elements, borders or frames. '
-                  f'Keep the original scene at its exact location and scale. '
-                  f'The original occupies x={canvas["offset_x"]}, y={canvas["offset_y"]}, '
-                  f'width={original.width}, height={original.height}. Fill only the new border naturally. '
-                  + params['prompt'])
-        body = dict(prompt=prompt, negative_prompt=params['negative_prompt'], width=canvas['width'], height=canvas['height'],
+        weight = self.outpaint_weight(settings)
+        if not weight.is_file() or self.digest(weight) != OUTPAINT_SHA256:
+            raise ValueError('扩图 LoRA v2 权重缺失或 SHA-256 校验失败')
+        capabilities = self.engine.request('GET', '/sdcpp/v1/capabilities')
+        matches = [row for row in capabilities.get('loras', [])
+                   if Path(row['path']).name in (OUTPAINT_FILE, OUTPAINT_ADAPTER)
+                   or row.get('name') == OUTPAINT_ADAPTER]
+        if len(matches) != 1:
+            raise ValueError('推理引擎未识别唯一的扩图 LoRA v2，请检查 LoRA 目录')
+        adapter = dict(path=matches[0]['path'], multiplier=1.0)
+        prompt = OUTPAINT_TRIGGER + ' Scene: ' + params['prompt'].strip()
+        body = dict(prompt=prompt, lora=[adapter], negative_prompt=params['negative_prompt'], width=canvas['width'], height=canvas['height'],
                     seed=params['seed'], batch_count=1, ref_images=[base64.b64encode(stream.getvalue()).decode()],
                     sample_params=dict(sample_method=params['sampler'], sample_steps=params['steps'], guidance={'txt_cfg': params['cfg']}),
-                    vae_tiling_params={'enabled': True}, output_format='png', output_bit_depth=8, embed_image_metadata=False)
+                    vae_tiling_params={'enabled': board.width * board.height > 1024 * 1024}, output_format='png', output_bit_depth=8, embed_image_metadata=False)
         if params['scheduler'] != 'default':
             body['sample_params']['scheduler'] = params['scheduler']
         if self.cancelled(job):
             raise InterruptedError('已取消扩图')
-        job['stage'] = '参考图扩展中'
+        job['stage'] = 'Qwen LoRA v2 扩图中'
         native = self.engine.request('POST', '/sdcpp/v1/img_gen', json=body)
         job['native_id'] = native['id']
         job['native_pending'] = True
@@ -556,7 +573,8 @@ class ImageTools(ImageToolModels):
                          settings_fingerprint=fingerprint(settings), seconds=time.monotonic()-start,
                          models={key: {k:v for k,v in item.items() if k != 'path'} | {'name':Path(item['path']).name}
                                  for key,item in self.engine.model_hashes(settings).items()},
-                         method='reference-edit-then-exact-composite')
+                         adapter=dict(id=OUTPAINT_ADAPTER, sha256=OUTPAINT_SHA256, **adapter),
+                         method='outpaint-lora-v2-reference-edit')
         return candidate, execution
 
 

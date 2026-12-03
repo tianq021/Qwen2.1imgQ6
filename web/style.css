@@ -210,3 +210,39 @@ body.light .canvas-props-toggle{background:#ffffffd9}
 @media(hover:none),(pointer:coarse){.card-quick-actions{position:static;background:var(--inset);padding:8px;opacity:1;transform:none;pointer-events:auto}.card-quick-button{min-height:44px;background:var(--panel);color:var(--text);border-color:var(--border)}.card-quick-button:hover{background:var(--accent-bg);color:var(--text)}.card-quick-button.image-trash-action{color:var(--warning)}}
 @container(max-width:219px){.card-quick-actions{position:static;grid-template-columns:repeat(2,minmax(0,1fr));background:var(--inset);padding:7px;opacity:1;transform:none;pointer-events:auto}.card-quick-button{min-height:44px;font-size:10px;background:var(--panel);color:var(--text);border-color:var(--border)}.card-quick-button:hover{background:var(--accent-bg);color:var(--text)}.card-quick-button.image-trash-action{color:var(--warning)}}
 @media(prefers-reduced-motion:reduce){.card-quick-actions{transition:none}}
+.sidebar{overflow-y:auto}
+.wan-controls,.wan-fields{display:flex;align-items:center;gap:12px;margin:14px 0}
+.wan-fields>label{flex:1;min-width:0}.wan-fields input{display:block;margin-top:5px;width:100%}
+#wan-form select,#wan-form textarea,#wan-form progress,#wan-progress{width:100%}
+#view-video .studio-grid>.panel{min-width:0;width:100%}
+.wan-screen{position:relative;width:100%;aspect-ratio:16/9;max-height:72vh;max-height:72dvh;background:var(--inset);border-radius:8px;display:grid;place-items:center;overflow:hidden}
+.wan-screen video{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain;object-position:center}
+.wan-history{display:grid;gap:5px}.wan-history button{text-align:left;white-space:normal;overflow-wrap:anywhere}
+#wan-error{color:var(--warning)}#wan-reference{display:block}#wan-reference input{display:block;width:100%;margin-top:6px}
+
+/* 怪图盲盒机 */
+.blindbox-machine{padding:clamp(20px,4vw,48px);text-align:center;border-radius:12px;background:radial-gradient(ellipse at top,var(--accent-bg),transparent 78%),var(--panel)}
+.blindbox-machine #blindbox-controls{display:flex;align-items:center;justify-content:center;gap:16px;flex-wrap:wrap;margin:18px 0}
+.blindbox-quality{border:0;padding:0;margin:0;display:flex;gap:12px;text-align:left;flex-wrap:wrap}
+.blindbox-quality label{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.blindbox-quality input{width:auto;margin:0;padding:0;accent-color:var(--accent)}
+.blindbox-machine #blindbox-progress{width:min(440px,100%);margin:14px 0 0;accent-color:var(--accent)}
+.blindbox-machine #blindbox-retry{margin-top:14px}
+.blindbox-result{display:grid;grid-template-columns:minmax(0,320px) minmax(0,1fr);gap:20px;align-items:center;text-align:left;margin:24px auto 0;max-width:800px}
+.blindbox-result img,.blindbox-dialog img{width:100%;display:block;object-fit:contain;border-radius:8px;background:var(--inset)}
+.blindbox-result img{animation:blindbox-reveal .35s ease-out both}
+@keyframes blindbox-reveal{from{opacity:0;transform:scale(.97)}}
+@media(prefers-reduced-motion:reduce){.blindbox-result img{animation:none}}
+.blindbox-result p{margin:8px 0}
+.blindbox-rarity{font-weight:650;color:var(--accent)}
+.blindbox-rarity[data-rarity="传说"]{color:var(--warning)}
+.blindbox-rarity[data-rarity="稀有"]{color:var(--teal)}
+.blindbox-album{margin:26px 0}
+.blindbox-album #blindbox-album-retry{margin-top:8px}
+.blindbox-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,138px),1fr));gap:12px}
+.blindbox-grid button{padding:0;text-align:left;color:var(--text);background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.blindbox-grid img{display:block;width:100%;aspect-ratio:1;object-fit:cover;background:var(--inset)}
+.blindbox-grid span{display:block;padding:6px 10px}
+.blindbox-dialog{width:min(620px,90vw);max-height:90vh}
+.blindbox-dialog img{max-height:58vh;margin-bottom:12px}
+@media(max-width:720px){.blindbox-result{grid-template-columns:1fr}.blindbox-result img{max-height:340px}}

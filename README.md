@@ -6,7 +6,7 @@
 
 ## 启动
 
-双击项目根目录的 **启动网页.cmd**。地址固定使用 `data/settings.json` 里的 `port`（默认 `http://127.0.0.1:7860`），启动窗口会显示实际地址并打开浏览器。
+双击项目根目录的 **启动网页.cmd**。地址固定使用 `data/settings.json` 里的 `port`（默认 `http://127.0.0.1:17860`），启动窗口会显示实际地址并打开浏览器。
 
 - **只允许一个实例**：如果该地址上已经有本工作台在运行，启动程序只打开浏览器然后立刻退出，不会启动第二个服务，也就不会重复加载模型、不会出现两套互不知情的生成队列。之前用 `--port` 启动、或地址文件指向别的端口时，也会先找到正在运行的那个实例，并把 `data/server-url.txt` 修正过来。
 - **端口被其他程序占用时不换端口**：打印占用提示并以退出码 1 结束，避免"换个端口再起一个实例"。请关闭占用该端口的程序，或修改 `data/settings.json` 的 `port`（先关掉旧窗口）后重试。
@@ -94,7 +94,7 @@
 
 ## 当前边界
 
-1. **生图链路已跑通，但显存吃紧**：文本编码器用 Qwen3VL-8B-Instruct GGUF、VAE 指向 F 盘共享目录。若 ComfyUI 同时运行（实测占用约 6 GB 显存），8 GB 卡只剩约 2 GB，必须依赖 CPU 卸载，512×512 单张也要数分钟；关闭 ComfyUI 后可用 Q6_K。参考图编辑所需 `models/mmproj-Qwen3VL-8B-Instruct-F16.gguf` 已下载（1,159,029,824 字节，约 1.16 GB），通过官方 SHA256 校验；记录见 `downloads/mmproj-verified.json`，可用 `scripts/download_mmproj.py` 重新下载 / 校验。当前仍需在设置的「视觉编码器」中填写完整路径，并另行实测参考图编辑。
+1. **生图链路已跑通，但显存吃紧**：文本编码器用 Qwen3VL-8B-Instruct GGUF，Q6、Q4、VAE 及扩图 LoRA 均位于本项目的 `models/`。若 ComfyUI 同时运行（实测占用约 6 GB 显存），8 GB 卡只剩约 2 GB，必须依赖 CPU 卸载，512×512 单张也要数分钟；关闭 ComfyUI 后可用 Q6_K。参考图编辑所需 `models/mmproj-Qwen3VL-8B-Instruct-F16.gguf` 已下载（1,159,029,824 字节，约 1.16 GB），通过官方 SHA256 校验；记录见 `downloads/mmproj-verified.json`，可用 `scripts/download_mmproj.py` 重新下载 / 校验。本机当前设置已指向项目内的视觉编码器。
 2. 原生运行库固定为 stable-diffusion.cpp `0518b34`；依据[固定版本上游 API](https://github.com/leejet/stable-diffusion.cpp/blob/0518b34/examples/server/api.md)接入。上下文就绪不等于所有权重已经读取；预加载开关用来提前读取权重。**引擎同一时间只有一个 context**，支持分别管理组件权重；整套卸载才会释放共享上下文。默认使用 `--offload-to-cpu` 将权重放在系统内存，GPU 计算时按需传输；运行设备不等于权重存放位置。8 GB 显存不能同时容纳 Q6、编码器和所有计算缓冲区，因此提供 VAE / 编码器 CPU 计算选项与显存预算。Windows 可以换出内存页，预加载也不保证永久物理驻留。
 3. 边界页记录实际生成任务结果；尚未开展自动分辨率压力测试，也没有声称当前硬件可运行 4096×4096。界面 4096 上限只是输入校验范围。
 4. 助手只在页面内收发文字与**你主动附加的图片**；对话不落盘，刷新即清空。**附加的图片会随请求发送到 DeepSeek**（本机先缩放为 JPEG），生图图库里的其他图片不会被自动上传。图片仅在用户消息中允许，单次对话最多 8 张、单图 ≤25 MB。密钥可只存内存，也可用 DPAPI 加密保存到本机（仅当前 Windows 用户可解密；换账户或拷到其他电脑都解不开，但同一账户下的恶意程序仍可借用解密）。可用性、计费与上游审核取决于 DeepSeek 账户本身，本版本未接入本地模型。
@@ -113,7 +113,7 @@
 | `outputs/outpaint/` | AI 扩图任务：输出 PNG、运行快照与日志 |
 | `configs/` | 放大 / 扩图默认参数；本机能力验收文件不随仓库提供 |
 | `data/image-tools/` | 放大 / 扩图的输入副本与描述文件 |
-| `models/` | 本项目自备的编码器权重（如 Qwen3VL-8B-Instruct GGUF），与 ComfyUI 目录互不影响 |
+| `models/` | 项目模型库：`unet/` 中的 Q6、Q4，`vae/`、`loras/`、`upscalers/` 及 GGUF 编码器。迁入的 W4A8 编码器保存在 `text_encoders/`，本引擎使用兼容的 GGUF 编码器。 |
 | `prompts/system.md` | 助手系统提示词，每次请求自动附加；可编辑，缺失时用内置默认值 |
 | `data/studio.sqlite3` | 图库索引、收藏、预设与任务记录 |
 | `data/settings.json` | 模型路径和应用设置 |

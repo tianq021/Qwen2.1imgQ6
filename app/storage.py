@@ -97,13 +97,17 @@ class Store:
             ''')
         self.settings_path = self.data / 'settings.json'
         # 默认使用项目内 models/ 的相对位置，不写死任何本机路径；可由设置页或环境变量覆盖。
+        models = ROOT / 'models'
+        diffusion = models / 'unet/qwen_image_2.1-Q6_K.gguf'
+        vae = models / 'vae/qwen_image_2.1_vae_bf16.safetensors'
         self.defaults = dict(
-            diffusion_model=os.environ.get('QWEN_DIFFUSION_MODEL', str(ROOT / 'models/qwen_image_2.1-Q6_K.gguf')),
+            diffusion_model=os.environ.get('QWEN_DIFFUSION_MODEL', str(diffusion if diffusion.is_file() else models / diffusion.name)),
             text_encoder=os.environ.get('QWEN_TEXT_ENCODER', str(ROOT / 'models/Qwen3VL-8B-Instruct-Q4_K_M.gguf')),
-            vae=os.environ.get('QWEN_VAE', str(ROOT / 'models/qwen_image_2.1_vae_bf16.safetensors')),
+            vae=os.environ.get('QWEN_VAE', str(vae if vae.is_file() else models / vae.name)),
             vision=os.environ.get('QWEN_VISION_MODEL', str(ROOT / 'models/mmproj-Qwen3VL-8B-Instruct-F16.gguf')),
             max_vram=6.0, text_encoder_cpu=True, vae_cpu=False,
-            keep_loaded=True, eager_load=False, battery_protection=True, output_directory='outputs', port=7860,
+            keep_loaded=True, eager_load=False, battery_protection=True, output_directory='outputs',
+            port=int(os.environ.get('QWEN_PORT', '17860')),
             extra_args='',
             assistant_url='https://api.deepseek.com', assistant_model='deepseek-flash')
 
@@ -208,39 +212,51 @@ class Store:
             return None
 
     def images(self, tag='all', query=''):
+        sql = '''SELECT id, path, name, width, height, size, created, sha256, config, tag, deleted
+                 FROM images WHERE deleted=? AND id NOT IN (SELECT image_id FROM vault_images)'''
+        params = [int(tag == 'trash')]
+        if tag == 'all':
+            sql += " AND tag IS NOT 'blocked'"
+        elif tag != 'trash':
+            sql += ' AND tag=?'
+            params.append(tag)
         with self.db() as db:
-            rows = db.execute('SELECT * FROM images WHERE deleted=? AND id NOT IN (SELECT image_id FROM vault_images) ORDER BY created DESC', (int(tag == 'trash'),)).fetchall()
+            rows = db.execute(sql + ' ORDER BY created DESC', params).fetchall()
+        search = query.casefold()
         result = []
         for row in rows:
             row = dict(row)
-            if tag not in ('all', 'trash') and row['tag'] != tag:
-                continue
-            if tag == 'all' and row['tag'] == 'blocked':
-                continue
-            if query.casefold() not in (row['name'] + row['config']).casefold():
+            if search and search not in (row['name'] + row['config']).casefold():
                 continue
             row['config'] = json.loads(row['config'])
-            row['bit_depth'] = self._bit_depth(row['path'])
-            row.pop('metadata')
-            row.pop('path')
+            row['bit_depth'] = self._bit_depth(row.pop('path'))
             result.append(row)
         return result
 
-    def image(self, identity):
+    def _image_row(self, identity, *, file_only=False):
+        columns = 'images.id, images.path, images.deleted' if file_only else 'images.*'
         with self.db() as db:
-            if db.execute('SELECT 1 FROM vault_images WHERE image_id=?', (identity,)).fetchone():
-                raise KeyError('图片已归入私密库，请在私密库解锁')
-            row = db.execute('SELECT * FROM images WHERE id=?', (identity,)).fetchone()
-        if row is None:
+            row = db.execute(f'''SELECT {columns}, vault_images.image_id AS private_id
+                                 FROM (SELECT ? AS image_id) AS requested
+                                 LEFT JOIN vault_images ON vault_images.image_id = requested.image_id
+                                 LEFT JOIN images ON images.id = requested.image_id
+                                                 AND vault_images.image_id IS NULL''', (identity,)).fetchone()
+        if row['private_id'] is not None:
+            raise KeyError('图片已归入私密库，请在私密库解锁')
+        if row['id'] is None:
             raise KeyError('图片不存在')
-        item = dict(row)
+        return row
+
+    def image(self, identity):
+        item = dict(self._image_row(identity))
+        item.pop('private_id')
         item['config'] = json.loads(item['config'])
         item['metadata'] = json.loads(item['metadata'])
         item['bit_depth'] = self._bit_depth(item['path'])
         return item
 
     def file(self, identity, thumb=False):
-        item = self.image(identity)
+        item = self._image_row(identity, file_only=True)
         if item['deleted']:
             raise KeyError('图片已移入回收站')
         return self.within(self.data / 'thumbs' / f'{identity}.webp' if thumb else item['path'])

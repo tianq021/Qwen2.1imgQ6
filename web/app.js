@@ -5,7 +5,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;',
 const gib = value => (value / 1024 ** 3).toFixed(2);
 const date = value => new Date(value * 1000).toLocaleString('zh-CN', {hour12:false});
 const state = {token:'', settings:null, status:null, images:[], jobs:[], selected:new Set(), filter:'all', preview:null, input:null, gpuHistory:[], view:'studio', connected:false, modelActionBusy:false};
-const titles = {studio:'创作工作台', upscale:'AI 放大', outpaint:'AI 扩图', gallery:'我的图库', favorites:'收藏与预设', models:'模型与显存', vault:'私密库', settings:'设置'};
+const titles = {video:'视频工作台', blindbox:'怪图盲盒机', studio:'创作工作台', upscale:'AI 放大', outpaint:'AI 扩图', gallery:'我的图库', favorites:'收藏与预设', models:'模型与显存', vault:'私密库', settings:'设置'};
 const imageToolInstances = {};
 let toastTimer, searchTimer, passwordAction;
 let previewHidden=false;
@@ -42,10 +42,10 @@ function toast(message) {
   $('#toast').textContent = message; $('#toast').classList.add('visible');
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('#toast').classList.remove('visible'), 4500);
 }
-async function api(path, {method='GET', body} = {}) {
+async function api(path, {method='GET', body, signal} = {}) {
   const headers = {'X-Studio-Token':state.token};
   if (body && !(body instanceof FormData)) headers['Content-Type'] = 'application/json';
-  const r = await fetch('/api' + path, {method, headers, ...(method==='GET'&&['/status','/jobs'].includes(path)?{signal:AbortSignal.timeout(10000)}:{}),body:body instanceof FormData ? body : body ? JSON.stringify(body) : undefined});
+  const r = await fetch('/api' + path, {method, headers, signal:signal ?? (method==='GET'&&['/status','/jobs'].includes(path)?AbortSignal.timeout(10000):undefined),body:body instanceof FormData ? body : body ? JSON.stringify(body) : undefined});
   const raw = await r.text();
   let data;
   try { data = raw ? JSON.parse(raw) : null; }
@@ -54,17 +54,20 @@ async function api(path, {method='GET', body} = {}) {
   }
   if (!r.ok) {
     const detail = data?.detail;
-    throw new Error(Array.isArray(detail) ? detail.map(e => `${e.loc.at(-1)}：${e.msg}`).join('；') : typeof detail==='string'?detail:`请求失败（HTTP ${r.status}）`);
+    throw Object.assign(new Error(Array.isArray(detail) ? detail.map(e => `${e.loc.at(-1)}：${e.msg}`).join('；') : typeof detail==='string'?detail:`请求失败（HTTP ${r.status}）`), {status:r.status});
   }
   return data;
 }
 function safe(action) { return async event => {try {await action(event);} catch(error) {toast(error.message);}}; }
+
 function empty(title, text, icon='◇') {return `<div class="empty-state"><span>${icon}</span><h3>${esc(title)}</h3><p>${esc(text)}</p></div>`;}
 
 function navigate(view) {
   if (!titles[view]) view = 'studio';
   if(view!=='vault'){$('#private-dialog').close();clearVaultPasswords();}
   state.view = view;
+  videoPanel.navigate(view === 'video' && !!state.token);
+  blindboxPanel.navigate(view === 'blindbox' && !!state.token);
   for (const mode of ['upscale', 'outpaint']) {
     if (view !== mode && imageToolInstances[mode]) {
       imageToolInstances[mode].destroy();
@@ -1186,9 +1189,11 @@ async function refreshStatus() {
     const status=await api('/status');
     if(requestId!==statusRequestId)return;
     state.connected=true;renderStatus(status);
+    blindboxPanel.setEngine(status.engine);
   }catch(error){
     if(requestId!==statusRequestId)return;
     state.connected=false;if(state.status)renderStatus(state.status);
+    blindboxPanel.setEngine(null);
     $('#connection').textContent='本地连接中断';updateGenerateAvailability();
     throw error;
   }

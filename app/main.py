@@ -27,6 +27,8 @@ from .resources import resource_snapshot
 from .assistant import assistant_routes, normalize_url
 from .vault import Vault
 from .image_tools import image_tool_routes
+from .wan_video import video_routes
+from .blindbox import blindbox_routes
 
 
 class Generation(BaseModel):
@@ -66,7 +68,7 @@ class Settings(BaseModel):
     eager_load: bool = False
     battery_protection: bool = True
     output_directory: str = Field(default='outputs', min_length=1, max_length=200)
-    port: int = Field(default=7860, ge=1024, le=65535)
+    port: int = Field(default=17860, ge=1024, le=65535)
     assistant_url: str = Field(default='https://api.deepseek.com', max_length=1000)
     assistant_model: str = Field(default='deepseek-flash', max_length=100)
     extra_args: str = Field(default='', max_length=2000)
@@ -163,6 +165,7 @@ def create_app(root=ROOT):
     tool_router, image_tools = image_tool_routes(store, engine)
     app.state.image_tools = image_tools
     app.include_router(tool_router)
+    app.include_router(video_routes(store, engine))
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=['127.0.0.1', 'localhost', 'testserver'])
 
     @app.middleware('http')
@@ -176,7 +179,7 @@ def create_app(root=ROOT):
         response.headers['Cache-Control'] = 'no-store'
         response.headers['X-Content-Type-Options'] = 'nosniff'
         response.headers['Referrer-Policy'] = 'no-referrer'
-        response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+        response.headers['Content-Security-Policy'] = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'"
         return response
 
     @app.exception_handler(ValueError)
@@ -373,15 +376,23 @@ def create_app(root=ROOT):
         return [{**job, 'image_ids': [identity for identity in job.get('image_ids', []) if identity not in private]}
                 for job in engine.list_jobs() if job.get('task_type') not in ('upscale', 'outpaint')]
 
-    @app.post('/api/jobs', status_code=202)
-    def generate(value: Generation):
+    def submit_generation(value: Generation, *, metadata=None):
         if not value.content_confirmed:
             raise ValueError('请确认遵守内容约定')
         if re.search(r'肢解|血腥内脏|伪造证件|冒充真人|\b(dismemberment)\b', value.prompt, re.I):
             raise ValueError('提示词触发已约定的内容限制，请修改')
         if value.input_id and not (store.data / 'inputs' / f'{value.input_id}.png').is_file():
             raise ValueError('参考图不存在，请重新上传')
-        return engine.submit(value.model_dump())
+        return engine.submit(value.model_dump() | (metadata or {}))
+
+    @app.post('/api/jobs', status_code=202)
+    def generate(value: Generation):
+        return submit_generation(value)
+
+    def submit_blindbox(config, rarity):
+        return submit_generation(Generation(**config), metadata={'blindbox_rarity': rarity})
+
+    app.include_router(blindbox_routes(store, engine, submit_blindbox))
 
     @app.post('/api/jobs/{identity}/cancel')
     def cancel(identity: str):

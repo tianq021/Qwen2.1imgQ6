@@ -23,7 +23,7 @@
     },
     outpaint: {
       title: 'AI 扩图',
-      lead: '扩大画布并在新增区域生成内容，默认严格保留原图像素。',
+      lead: '使用 Qwen Image 2.1 Outpaint LoRA v2 延伸画面，默认逐像素保留原图。',
       badge: '扩图'
     }
   };
@@ -1408,7 +1408,7 @@
     }
     var targetPixels = width * height;
     if (targetPixels <= 2_500_000) {
-      lines.push('预计显存约 7.6 GB（含后台） · 系统内存约 15 GB · 16 步参考约 27 分钟');
+      lines.push('实际耗时取决于画布大小、步数和模型加载状态，可在完成后的任务详情查看。');
     } else {
       lines.push('预计显存 ≥ 8 GB、系统内存 18 GB+，可能耗尽 · 4K 已实测不可行，预计失败或超过 1 小时');
     }
