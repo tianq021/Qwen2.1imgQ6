@@ -20,11 +20,10 @@ sys.path.insert(0, str(ROOT))
 
 import httpx  # noqa: E402
 
-from app.process import EngineRegistry, pid_alive, process_memory, process_path, terminate_pid  # noqa: E402
+from app.process import EngineRegistry, engine_executable, pid_alive, process_memory, process_path, terminate_pid  # noqa: E402
 
 KEYS = ('diffusion_model', 'text_encoder', 'vae', 'vision')
 LABELS = {'diffusion_model': '扩散模型', 'text_encoder': '文本编码器', 'vae': 'VAE', 'vision': '视觉编码器'}
-EXE = ROOT / 'runtime/stable-diffusion.cpp/sd-server.exe'
 
 
 def gib(value):
@@ -49,7 +48,7 @@ def find_engine():
     if not pid_alive(pid):
         return {'record': record, 'alive': False}
     actual = process_path(pid)
-    if actual and Path(actual).resolve() != EXE.resolve():
+    if actual and Path(actual).resolve() != engine_executable(ROOT, record.get('settings') or {}).resolve():
         return {'record': record, 'alive': False, 'foreign': actual}
     return {'record': record, 'alive': True, 'pid': pid, 'url': f'http://127.0.0.1:{port}'}
 

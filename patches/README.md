@@ -1,7 +1,7 @@
 # stable-diffusion.cpp 本地补丁
 
 `stable-diffusion-cpp-16bit.patch` 是 `native/stable-diffusion.cpp` 工作区相对其
-`HEAD`（`59be96e`，上游 `0518b34`）的完整改动，共 **18 个文件、698 行新增、28 行删除**。
+`HEAD`（`59be96e`，上游 `0518b34`）的完整改动。
 文件为 UTF-8 文本、LF 换行，可直接阅读与 diff。
 
 ## 改动范围
@@ -35,3 +35,9 @@ git apply /path/to/stable-diffusion-cpp-16bit.patch
 - 补丁基于上述上游快照；升级上游后可能需要手工解决冲突。
 - 构建产物 `build-cpu/`、`.git/` 均未包含在补丁中。
 - 在当前工作区可用 `git apply --check --reverse` 验证补丁与改动一致。
+
+## 常驻权重运行库
+
+开启「权重常驻」时，工作台从 `runtime/stable-diffusion.cpp/resident/` 启动服务，向子进程设置 `SD_RESIDENT_WEIGHTS_ONLY=1`。启动参数 `--eager-load --params-backend cpu,diffusion=cuda0` 将基础模型权重预读到指定设备。容量不足时，模型管理器可以回收工作区和重复的计算副本，随后仍不足则返回失败。此模式不把已驻留权重逐出到模型文件。
+
+应用本补丁并使用项目现有的动态 GGML 配置构建后，将配套 `sd-server.exe` 和生成的 `stable-diffusion.dll` 放入上述 `resident/` 子目录。CUDA、GGML 及其它公共运行库从父目录加载。启动普通模式和放大工具时仍使用各自原有的运行库。首次预读、输出保存和 Windows 自身的分页属于独立的磁盘活动。

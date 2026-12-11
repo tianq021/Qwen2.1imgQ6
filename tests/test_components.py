@@ -68,6 +68,39 @@ class ComponentTests(unittest.TestCase):
         process.terminate.assert_not_called()
         self.assertIs(self.engine.process, process)
 
+    def test_resident_launch_uses_private_runtime_and_explicit_weight_devices(self):
+        settings = self.store.settings() | {'resident_weights': True, 'eager_load': False}
+        process = Mock(pid=99999999)
+        process.poll.return_value = None
+        with patch('app.engine.ROOT', self.store.root), patch('app.engine.subprocess.Popen', return_value=process) as launch, \
+             patch.object(self.engine, 'request', return_value={'state': 'ready'}):
+            self.engine._load(settings)
+            command = launch.call_args.args[0]
+            self.assertEqual(Path(command[0]).parent.name, 'resident')
+            self.assertEqual(command[command.index('--params-backend') + 1], 'cpu,diffusion=cuda0')
+            self.assertIn('--eager-load', command)
+            self.assertEqual(launch.call_args.kwargs['env']['SD_RESIDENT_WEIGHTS_ONLY'], '1')
+
+    def test_resident_preparation_reuses_complete_weights_and_loads_released_component(self):
+        settings = self.store.settings() | {'resident_weights': True}
+        def snapshot(vae_loaded):
+            return {'components': {key: {
+                'loaded_tensors': 1 if key != 'vae' or vae_loaded else 0, 'tensors': 1,
+                'device_buffer_bytes': 16 if key == 'diffusion_model' else 0,
+                'host_buffer_bytes': 16 if key != 'diffusion_model' else 0}
+                for key in ('diffusion_model', 'vae', 'text_encoder', 'vision')}}
+        with patch.object(self.engine, 'request', side_effect=[snapshot(False), snapshot(True)]) as request:
+            self.engine.prepare_resident_weights(settings, lambda: False)
+            self.assertEqual(request.call_count, 2)
+            request.assert_called_with('POST', '/sdcpp/v1/models/components/vae/load', timeout=1800)
+        with patch.object(self.engine, 'request', return_value=snapshot(True)) as request:
+            self.engine.prepare_resident_weights(settings, lambda: False)
+            request.assert_called_once_with('GET', '/sdcpp/v1/models/components', timeout=5)
+        misplaced = snapshot(True)
+        misplaced['components']['diffusion_model']['device_buffer_bytes'] = 0
+        with patch.object(self.engine, 'request', return_value=misplaced), self.assertRaisesRegex(RuntimeError, '未全部驻留'):
+            self.engine.prepare_resident_weights(settings, lambda: False)
+
     def test_context_ready_during_component_bootstrap_still_blocks_other_operations(self):
         from app.main import Generation
         entered, release = threading.Event(), threading.Event()

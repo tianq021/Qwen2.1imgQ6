@@ -4,7 +4,7 @@ const $$ = (s, base = document) => [...base.querySelectorAll(s)];
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const gib = value => (value / 1024 ** 3).toFixed(2);
 const date = value => new Date(value * 1000).toLocaleString('zh-CN', {hour12:false});
-const state = {token:'', settings:null, status:null, images:[], jobs:[], selected:new Set(), filter:'all', preview:null, input:null, gpuHistory:[], view:'studio', connected:false, modelActionBusy:false};
+const state = {token:'', settings:null, status:null, images:[], jobs:[], selected:new Set(), vaultSelected:new Set(), filter:'all', grade:'all', category:'A', tags:new Set(), tagData:null, tagEditing:null, preview:null, input:null, gpuHistory:[], view:'studio', connected:false, modelActionBusy:false};
 const titles = {video:'视频工作台', blindbox:'怪图盲盒机', studio:'创作工作台', upscale:'AI 放大', outpaint:'AI 扩图', gallery:'我的图库', favorites:'收藏与预设', models:'模型与显存', vault:'私密库', settings:'设置'};
 const imageToolInstances = {};
 let toastTimer, searchTimer, passwordAction;
@@ -62,8 +62,15 @@ function safe(action) { return async event => {try {await action(event);} catch(
 
 function empty(title, text, icon='◇') {return `<div class="empty-state"><span>${icon}</span><h3>${esc(title)}</h3><p>${esc(text)}</p></div>`;}
 
-function navigate(view) {
+function navigate(view, {category='A', tag}={}) {
   if (!titles[view]) view = 'studio';
+  if(view==='gallery'){
+    state.tags.clear();
+    if(tag)state.tags.add(tag);
+    state.category=category;
+    $('#gallery-grid').replaceChildren();
+    if(state.tagData)renderTagFilters();
+  }
   if(view!=='vault'){$('#private-dialog').close();clearVaultPasswords();}
   state.view = view;
   videoPanel.navigate(view === 'video' && !!state.token);
@@ -144,12 +151,21 @@ function imageTagButton(image, tag, label, icon, className='button subtle') {
   const active=image.tag===tag;
   return `<button type="button" class="${className}${active?' is-active':''}" data-action="tag" data-id="${image.id}" data-tag="${active?'none':tag}" data-tag-kind="${tag}" aria-pressed="${active}" title="${active?'取消':''}${label}"><span aria-hidden="true">${icon}</span> ${active?'已':''}${label}</button>`;
 }
-function card(image, {trash=false}={}) {
+const CLASS_LABELS={A:'正常',B:'轻度',C:'性相关',D:'极端'};
+function taxonomyBadges(image, taxonomy) {
+  const category=(image.category||'A').toUpperCase();
+  const tags=(image.tags||[]).filter(name=>taxonomy.parents.get(name)===category);
+  const shown=tags.slice(0,5).map(name=>`<button type="button" class="tag-chip" data-action="filter-tag" data-parent="${category}" data-tag="${esc(name)}" title="按「${esc(name)}」筛选">${esc(name)}</button>`).join('');
+  const more=tags.length>5?`<span class="tag-chip muted">+${tags.length-5}</span>`:'';
+  const quality=image.quality==='F'?'<span class="grade-badge grade-f" title="'+esc(image.quality_reason||'质量差')+'">F</span>':'';
+  return `<span class="taxonomy-badges"><button type="button" class="category-badge category-${category.toLowerCase()}" data-action="edit-tags" data-id="${image.id}" title="编辑大类与小标签">${esc(category)} ${esc(CLASS_LABELS[category]||'')}</button>${quality}${shown}${more}<button type="button" class="tag-edit" data-action="edit-tags" data-id="${image.id}" aria-label="编辑标签" title="编辑标签">✎</button></span>`;
+}
+function card(image, {trash=false, taxonomy=state.tagData}={}) {
   return `<article class="image-card ${state.selected.has(image.id)?'selected':''}">
     ${trash?'<div class="trash-placeholder">⌫</div>':`<div class="card-media"><button class="card-image" data-action="detail" data-id="${image.id}" aria-label="查看 ${esc(image.name)}"><img src="/api/images/${image.id}/file?thumb=true" loading="lazy" alt="${esc(image.name)}"></button><label class="card-select"><input type="checkbox" data-select="${image.id}" ${state.selected.has(image.id)?'checked':''}> 比较</label><button class="card-favorite ${image.tag==='favorite'?'is-favorite':''}" data-action="favorite" data-id="${image.id}" data-tag="${image.tag}" title="${image.tag==='favorite'?'取消收藏':'收藏'}" aria-label="${image.tag==='favorite'?'取消收藏':'收藏'}" aria-pressed="${image.tag==='favorite'}">${image.tag==='favorite'?'♥':'♡'}</button><div class="card-quick-actions" role="group" aria-label="图片快捷操作">
       ${imageActionsMarkup(image, {compact:true})}
     </div></div>`}
-    <div class="image-card-info"><h3 title="${esc(image.name)}">${esc(image.name)}</h3><div><span>${image.width} × ${image.height}</span><span>${new Date(image.created*1000).toLocaleDateString('zh-CN')}</span></div>${trash?`<button class="button subtle trash-restore" data-action="restore" data-id="${image.id}">恢复文件</button>`:''}</div></article>`;
+    <div class="image-card-info"><h3 title="${esc(image.name)}">${esc(image.name)}</h3><div><span>${image.width} × ${image.height}</span><span>${new Date(image.created*1000).toLocaleDateString('zh-CN')}</span>${taxonomyBadges(image,taxonomy)}</div>${trash?`<div class="trash-actions"><button class="button subtle trash-restore" data-action="restore" data-id="${image.id}">恢复文件</button><button class="button subtle image-trash-action" data-action="purge" data-id="${image.id}">彻底删除</button></div>`:''}</div></article>`;
 }
 async function refreshImages() {
   state.images = await api('/images');
@@ -172,13 +188,89 @@ function clearPreview() {
   updateCanvasNav();
   updatePreviewVisibility();
 }
+async function loadTagData(filter) {
+  const data=await api('/gallery/taxonomy?tag='+encodeURIComponent(filter));
+  data.parents=new Map(data.dimensions.flatMap(dim=>dim.tags.map(tag=>[tag.name,tag.category])));
+  return data;
+}
+
+let galleryRequest=0;
 async function refreshGallery() {
-  const images = await api(`/images?tag=${state.filter}&q=${encodeURIComponent($('#gallery-search').value)}`);
+  const request=++galleryRequest;
+  const data=await loadTagData(state.filter);
+  if(request!==galleryRequest)return;
+  const tags=usedCategoryTags(data,state.category);
+  const available=new Set(tags.map(t=>t.name));
+  for(const name of state.tags)if(!available.has(name))state.tags.delete(name);
+  state.tagData=data;
+  renderTagFilters();
+  const params=new URLSearchParams({tag:state.filter,q:$('#gallery-search').value,category:state.category});
+  if(state.tags.size)params.set('tags',[...state.tags].join(','));
+  const images=await api(`/images?${params}`);
+  if(request!==galleryRequest)return;
+  $('#trash-clear').classList.toggle('hidden', state.filter!=='trash' || !images.length);
   $('#gallery-grid').innerHTML = images.map(im=>card(im,{trash:state.filter==='trash'})).join('') || empty('这里还没有作品', state.filter==='trash'?'删除的图片会保留在回收站，可随时恢复。':'尝试切换筛选条件，或扫描本地图片。','▦');
 }
+
+function selectCategory(category){
+  if(state.category===category)return;
+  state.category=category;
+  state.tags.clear();
+  $('#gallery-grid').replaceChildren();
+  if(state.tagData)renderTagFilters();
+}
+
+function usedCategoryTags(data,category) {
+  return data.dimensions.flatMap(dim=>dim.tags).filter(t=>t.category===category && t.category_count>0);
+}
+
+function renderTagFilters() {
+  const data=state.tagData;
+  const counts=new Map(data.classes.map(c=>[c.key,c.count]));
+  for(const button of $$('#category-filters [data-category]')){
+    const key=button.dataset.category;
+    const selected=state.category===key;
+    button.textContent=key==='all'?`全部·${data.total}`:`${key} ${CLASS_LABELS[key]}·${counts.get(key)||0}`;
+    button.classList.toggle('selected',selected);
+    button.setAttribute('aria-pressed',String(selected));
+  }
+  const box=$('#tag-filters');
+  const tags=usedCategoryTags(data,state.category);
+  box.classList.toggle('hidden',!tags.length);
+  box.innerHTML=tags.map(t=>{
+    const selected=state.tags.has(t.name);
+    return `<button type="button" class="tag-chip${selected?' is-active':''}" data-tag="${esc(t.name)}" aria-pressed="${selected}">${esc(t.name)}<small>${t.category_count}</small></button>`;
+  }).join('');
+}
+
+function renderTagEditor(){
+  const edit=state.tagEditing;
+  if(!edit)return;
+  $('#tag-class-picker').innerHTML=edit.taxonomy.classes.map(c=>`<button type="button" data-class="${c.key}" class="${edit.category===c.key?'selected':''}" aria-pressed="${edit.category===c.key}">${c.key} ${esc(CLASS_LABELS[c.key]||c.label)}</button>`).join('');
+  const used=[], unused=[];
+  for(const dim of edit.taxonomy.dimensions){
+    const active=[], other=[];
+    for(const t of dim.tags){
+      if(t.category!==edit.category)continue;
+      const checked=edit.tags.has(t.name);
+      const group=t.category_count>0||checked?active:other;
+      group.push(`<label class="tag-check"><input type="checkbox" value="${esc(t.name)}" ${checked?'checked':''}> ${esc(t.name)} <small>${t.category_count}</small></label>`);
+    }
+    const groupMarkup=options=>`<div class="tag-group"><h4>${esc(dim.label)}</h4><div class="tag-group-items">${options.join('')}</div></div>`;
+    if(active.length)used.push(groupMarkup(active));
+    if(other.length)unused.push(groupMarkup(other));
+  }
+  $('#tag-editor').innerHTML=used.join('')+(unused.length?`<details><summary>添加本类未使用的标签</summary>${unused.join('')}</details>`:'');
+  updateEditingCount();
+}
+function updateEditingCount(){
+  const edit=state.tagEditing;
+  const count=[...edit.tags].filter(name=>edit.taxonomy.parents.get(name)===edit.category).length;
+  $('#tag-count').textContent=`（已选 ${count}）`;
+}
 async function refreshFavorites() {
-  const [images,presets] = await Promise.all([api('/images?tag=favorite'),api('/presets')]);
-  $('#favorite-grid').innerHTML=images.map(im=>card(im)).join('') || empty('把喜欢的画面留在这里','点击图片上的爱心，即可收藏。','♡');
+  const [images,presets,taxonomy] = await Promise.all([api('/images?tag=favorite'),api('/presets'),loadTagData('favorite')]);
+  $('#favorite-grid').innerHTML=images.map(im=>card(im,{taxonomy})).join('') || empty('把喜欢的画面留在这里','点击图片上的爱心，即可收藏。','♡');
   $('#preset-grid').innerHTML=presets.map(p=>`<article class="panel preset-card"><h3>${esc(p.name)}</h3><p>${esc(p.config.prompt)}</p><small>${p.config.width} × ${p.config.height} · ${p.config.steps} 步 · CFG ${p.config.cfg}</small><footer><button type="button" class="button subtle" data-action="use-preset" data-id="${p.id}">应用参数 ↗</button><button type="button" class="text-button" data-action="delete-preset" data-id="${p.id}">删除</button></footer></article>`).join('')||empty('收藏一组好参数','在创作设置中点击「保存为预设」。','✦');
 }
 async function savePreset() {
@@ -332,26 +424,55 @@ function imageActionsMarkup(image, {compact=false}={}) {
   const cls=compact?'card-quick-button':'button subtle';
   const button=(action,label,extra='')=>`<button type="button" class="${cls}${action==='trash'?' image-trash-action':''}" data-action="${action}" data-id="${image.id}" ${extra}>${label}</button>`;
   const tags=imageTagButton(image,'favorite','收藏','☆',cls)+imageTagButton(image,'like','喜欢','♡',cls)+imageTagButton(image,'dislike','不喜欢','×',cls);
-  const navigation=compact?button('detail','查看详情')+button('preview','画布预览')+button('compare-select',state.selected.has(image.id)?'取消比较':'加入比较',`aria-pressed="${state.selected.has(image.id)}"`):'';
+  const navigation=compact?button('detail','详情与分类')+button('preview','画布预览')+button('compare-select',state.selected.has(image.id)?'取消比较':'加入比较',`aria-pressed="${state.selected.has(image.id)}"`):'';
   const download=`<a class="${cls}" href="/api/images/${image.id}/file?download=true" title="${image.bit_depth===16?'下载 16 bit 原图':'下载原图'}">${!compact&&image.bit_depth===16?'下载 16 bit 原图':'下载原图'}</a>`;
   const export8=image.bit_depth===16?`<a class="${cls}${compact?' card-export8':''}" href="/api/images/${image.id}/export?depth=8">导出 8 bit 副本</a>`:'';
   return tags+navigation+button('reuse','复用参数')+download+button('export','导出配置')+button('tag',image.tag==='blocked'?'取消隐藏':'隐藏图片',`data-tag="${image.tag==='blocked'?'none':'blocked'}" data-tag-kind="blocked" aria-pressed="${image.tag==='blocked'}"`)+button('encrypt',compact?'加密':'加密至私密库')+button('trash','移入回收站')+export8;
 }
 function metadataMarkup(image, actions=true) {
   const c=image.config;
-  const fields=[['尺寸',`${image.width} × ${image.height}`],['文件色深',image.bit_depth?`${image.bit_depth} bit / 通道`:'未记录'],['种子',c.seed??'未记录'],['步数',c.steps??'未记录'],['CFG',c.cfg??'未记录'],['采样器',c.sampler||c.sampler_name||'未记录'],['调度器',c.scheduler||'未记录'],['生成耗时',c.elapsed_seconds!=null?c.elapsed_seconds.toFixed(1)+' 秒':'历史图未记录'],[c.generated_at?'生成时间':'文件修改时间',date(c.generated_at||image.created)]];
+  const fields=[['尺寸',`${image.width} × ${image.height}`],['文件大小',image.size?((image.size/1024**2).toFixed(2)+' MiB'):'未记录'],['文件色深',image.bit_depth?`${image.bit_depth} bit / 通道`:'未记录'],['种子',c.seed??'未记录'],['步数',c.steps??'未记录'],['CFG',c.cfg??'未记录'],['采样器',c.sampler||c.sampler_name||'未记录'],['调度器',c.scheduler||'未记录'],['生成耗时',c.elapsed_seconds!=null?c.elapsed_seconds.toFixed(1)+' 秒':'历史图未记录'],[c.generated_at?'生成时间':'文件修改时间',date(c.generated_at||image.created)]];
   if(image.bit_depth===16)fields.push(['引擎声明',c.bit_depth_engine_declared!=null?`${c.bit_depth_engine_declared} bit / 通道`:'未记录'],['精度来源',c.precision_source||'未记录']);
   const depthNote=image.bit_depth===16?'':'<p class="small muted">原图为 8 bit：无法导出真正的 16 bit 文件。</p>';
   return `<div class="detail-info"><h3>画面描述</h3><p class="prompt-text">${esc(c.prompt||'原文件未提供可解析的文字提示词。')}</p>${c.negative_prompt?`<h3>反向提示词</h3><p class="prompt-text">${esc(c.negative_prompt)}</p>`:''}<div class="metadata-grid">${fields.map(([k,v])=>`<div><small>${esc(k)}</small>${esc(v)}</div>`).join('')}</div><h3>模型</h3><p class="small muted">${esc(c.model||c.models?.diffusion_model?.path||'未记录')}</p><h3>SHA256 · 图片文件</h3><div class="hash">${esc(image.sha256)}</div><p class="small muted" style="margin-top:12px">${esc(c.reproducibility||'复用参数不能保证跨软件或跨硬件逐像素复现。')}</p>${actions?`<div class="detail-actions">${imageActionsMarkup(image)}</div>`:''}${depthNote}<details><summary>完整配置与原始元数据</summary><pre>${esc(JSON.stringify({config:c,metadata:image.metadata},null,2))}</pre></details></div>`;
 }
-async function detail(identity) {
+let detailRequest=0;
+async function detail(identity, editTags=false) {
+  const request=++detailRequest;
   const image=await api('/images/'+identity);
-  const source=image.bit_depth===16?`/api/images/${identity}/preview`:`/api/images/${identity}/file`;
-  $('#dialog-title').textContent=image.name;
-  $('#image-detail').innerHTML=`<div class="detail-preview"><img src="${source}" alt="${esc(image.name)}"></div>${metadataMarkup(image)}`;
-  $('#image-dialog').dataset.id=identity;
-  if(!$('#image-dialog').open)$('#image-dialog').showModal();
+  if(request!==detailRequest)return;
+  const dialog=$('#image-dialog');
+  const source=`/api/images/${identity}/${image.bit_depth===16?'preview':'file'}`;
+  const preview=image.deleted?'<span class="muted">图片已移入回收站</span>':`<img src="${source}" alt="${esc(image.name)}">`;
+  state.tagEditing=null;
+  $('#dialog-title').textContent=`作品详情与分类 · ${image.name}`;
+  $('#image-detail').innerHTML=`<div class="detail-preview">${preview}</div>${metadataMarkup(image,!image.deleted)}`;
+  dialog.dataset.id=identity;
+  if(!dialog.open)dialog.showModal();
+  dialog.scrollTop=0;
+  try{
+    const taxonomy=state.view==='gallery' && state.tagData ? state.tagData : await loadTagData(state.view==='favorites'?'favorite':'all');
+    if(!dialog.open||request!==detailRequest)return;
+    const originalTags=Array.isArray(image.tags)?image.tags:JSON.parse(image.tags||'[]');
+    state.tagEditing={id:identity,category:image.category||'A',tags:new Set(originalTags),originalTags,taxonomy};
+    $('#image-detail .detail-info').prepend($('#detail-classification').content.cloneNode(true));
+    renderTagEditor();
+    if(editTags){
+      $('#tag-form .detail-subtags').open=true;
+      $('#tag-class-picker [aria-pressed="true"]')?.focus();
+    }
+  }catch(error){
+    if(dialog.open && request===detailRequest)toast('分类信息加载失败：'+error.message);
+  }
 }
+$('#image-dialog').addEventListener('close',()=>{
+  if($('#image-dialog').open)return;
+  detailRequest++;
+  state.tagEditing=null;
+  delete $('#image-dialog').dataset.id;
+  $('#dialog-title').textContent='作品详情与分类';
+  $('#image-detail').replaceChildren();
+});
 function downloadJSON(data,name) {
   const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
   const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -417,6 +538,23 @@ function updateGenerateAvailability(){
   button.disabled=reasons.length>0;
   button.title=reasons.length?'暂不能生成：'+reasons.join('；'):'';
 }
+function residentWeightUsage(data) {
+  if (data.engine.state !== 'ready' || !data.engine.pid) return null;
+  const components = data.models.components.filter(m => m.active_name);
+  if (!components.length || !components.every(m =>
+    ['resident_gpu', 'resident_ram'].includes(m.weight_placement) &&
+    m.residency?.tensors > 0 && Number.isFinite(m.residency.loaded_tensors) &&
+    Number.isFinite(m.residency.device_buffer_bytes) && Number.isFinite(m.residency.host_buffer_bytes)
+  )) return null;
+  let gpu = 0, ram = 0, complete = 0;
+  for (const {residency: r, weight_placement} of components) {
+    gpu += r.device_buffer_bytes;
+    ram += r.host_buffer_bytes;
+    const targetBytes = weight_placement === 'resident_gpu' ? r.device_buffer_bytes : r.host_buffer_bytes;
+    if (r.loaded_tensors === r.tensors && targetBytes > 0) complete++;
+  }
+  return {gpu, ram, label: complete === components.length ? '模型权重已常驻' : `已常驻组件 ${complete}/${components.length}`};
+}
 function renderStatus(data) {
   state.status=data;
   $('#connection').innerHTML=state.connected?'<i class="status-dot"></i> 本地连接':'本地连接中断';
@@ -436,21 +574,26 @@ function renderStatus(data) {
   $('#model-status-label').textContent=missing.length?'模型待配置':'模型已就绪';
   updateGenerateAvailability();
   const readiness=$('#readiness');
-  readiness.innerHTML=`<span class="notice-icon">${missing.length?'i':'✓'}</span><div><strong>${missing.length?'完成模型配置，即可开始创作':'模型文件已就绪'}</strong><p>${esc(missing.length?missing.join('；'):'首次生成会加载模型并验证兼容性。')}</p></div><button class="text-button" data-go="models">管理模型 →</button>`;
+  const weights=residentWeightUsage(data);
+  const weightUsage=weights?`权重显存 ${gib(weights.gpu)} GiB · 权重内存 ${gib(weights.ram)} GiB`:'';
+  const readinessTitle=missing.length?'完成模型配置，即可开始创作':weights?.label||'模型文件已就绪';
+  const readinessDetail=missing.length?missing.join('；'):weightUsage||'首次生成会加载模型并验证兼容性。';
+  readiness.innerHTML=`<span class="notice-icon">${missing.length?'i':'✓'}</span><div><strong>${esc(readinessTitle)}</strong><p>${esc(readinessDetail)}</p></div><button class="text-button" data-go="models">管理模型 →</button>`;
   const labels={idle:'引擎待命',loading:'模型加载中',ready:'模型上下文就绪',error:'引擎异常'};
-  $('#engine-state').textContent=labels[data.engine.state]||data.engine.state;
+  $('#engine-state').textContent=weights?.label||labels[data.engine.state]||data.engine.state;
   const componentCards=data.models.components.map((m,i)=>{
     const r=m.residency;
     const badge=r?(r.loaded_tensors===0?'权重未加载':r.loaded_tensors===r.tensors?'权重已加载':'部分权重已加载'):m.loaded?(m.eager_load?'权重已预加载':'上下文就绪'):m.state==='available'?'文件就绪':m.state==='incompatible'?'格式不兼容':m.optional?'可选 · 未配置':'文件缺失';
     const tone=m.loaded||m.state==='available'?'ok':'warning';
-    const placement=m.weight_placement==='custom'?'自定义权重分配（以运行日志为准）':'权重放在系统内存，GPU 计算时按需传输';
+    const placement=({'resident_gpu':'权重常驻目标：显存','resident_ram':'权重常驻目标：系统内存','custom':'按自定义参数分配权重','CPU':'权重放在系统内存，GPU 计算时按需传输'})[m.weight_placement]||'权重由引擎分配';
+    const activeModel=m.active_name&&m.active_name!==m.name?`<p class="small">当前引擎使用 ${esc(m.active_name)}</p>`:'';
     const independent=data.models.individual_preload_supported;
     const busy=state.modelActionBusy||!state.connected||!!data.engine.active_job||!!data.engine.queued||data.engine.state==='loading'||!!data.engine.component_operation;
     const loadDisabled=busy||!!data.engine.power?.blocked||m.state!=='available'||r?.supported===false||!!(r&&r.tensors>0&&r.loaded_tensors===r.tensors);
     const releaseDisabled=busy||!r?.loaded_tensors||r?.supported===false;
     const residency=r?`已读入权重 ${gib(r.loaded_weight_bytes)} / ${gib(r.weight_bytes)} GiB · 权重缓冲区内存 ${gib(r.host_buffer_bytes)} GiB / 显存 ${gib(r.device_buffer_bytes)} GiB`:'尚未读取组件占用；首次操作会创建组合上下文，仅加载所选权重。';
     const controls=independent?`<p class="small muted">${residency}</p>${r?.supported===false?'<p class="small muted">当前 mmap 模式不支持独立组件操作。</p>':''}<div class="component-actions"><button type="button" class="button subtle" data-action="component-load" data-key="${m.key}" ${loadDisabled?'disabled':''}>加载此组件权重</button><button type="button" class="button subtle" data-action="component-release" data-key="${m.key}" ${releaseDisabled?'disabled':''}>释放此组件权重</button></div>`:'<p class="small muted">单组件实际内存 / 显存：引擎未提供统计。独立加载 / 卸载暂不支持。</p>';
-    return {full:`<article class="panel model-card"><div class="model-card-top"><div class="model-card-icon">${['⬡','≋','◈','▧'][i]}</div><span class="badge ${tone}">${badge}</span></div><h3>${esc(m.label)}</h3><p class="filename">${esc(m.name)}</p><p class="path">${esc(m.path)}</p><p>${esc(m.detail)}</p><p class="small">权重文件 ${m.size?gib(m.size)+' GiB':'—'} · 运行设备 ${esc(m.device)}</p><p class="small muted">${placement}</p>${controls}</article>`,compact:`<article class="studio-component"><h3>${esc(m.label)}</h3><span class="badge ${tone}">${badge}</span>${controls}</article>`};
+    return {full:`<article class="panel model-card"><div class="model-card-top"><div class="model-card-icon">${['⬡','≋','◈','▧'][i]}</div><span class="badge ${tone}">${badge}</span></div><h3>${esc(m.label)}</h3><p class="filename">${esc(m.name)}</p><p class="path">${esc(m.path)}</p>${activeModel}<p>${esc(m.detail)}</p><p class="small">权重文件 ${m.size?gib(m.size)+' GiB':'—'} · 运行设备 ${esc(m.device)}</p><p class="small muted">${placement}</p>${controls}</article>`,compact:`<article class="studio-component"><h3>${esc(m.label)}</h3><span class="badge ${tone}">${badge}</span>${activeModel}${controls}</article>`};
   });
   $('#model-cards').innerHTML=componentCards.map(c=>c.full).join('');
   $('#studio-components').innerHTML=componentCards.map(c=>c.compact).join('');
@@ -458,13 +601,14 @@ function renderStatus(data) {
   $('#resource-process-memory').textContent=measure(memory.process_rss);
   $('#resource-private-memory').textContent=measure(memory.process_private);
   $('#resource-system-memory').textContent=`${measure(memory.available)} / ${measure(memory.total)}`;
-  $('#resource-process-gpu').textContent=measure(gpu?.process_used);
+  const showWeightGpu=weights && gpu?.process_used==null;
+  $('#resource-process-gpu').textContent=showWeightGpu?`${measure(weights.gpu)}（仅权重）`:measure(gpu?.process_used);
   $('#resource-pid').textContent=data.engine.pid?`推理进程 PID ${data.engine.pid}`:'推理进程未启动';
-  $('#resource-gpu-note').textContent=data.engine.pid&&gpu?.process_used==null?'驱动未提供进程显存数据（Windows WDDM 常见限制）；下方仍显示整张显卡的实测占用。':'进程数据只统计本工作台启动的推理服务；整卡显存还包含其他程序。';
+  $('#resource-gpu-note').textContent=showWeightGpu?'驱动未提供进程显存总量，当前数值来自引擎的组件权重缓冲区。':data.engine.pid&&gpu?.process_used==null?'驱动未提供进程显存数据（Windows WDDM 常见限制）；下方仍显示整张显卡的实测占用。':'进程数据只统计本工作台启动的推理服务；整卡显存还包含其他程序。';
   renderResourceSummary(data);
   renderPowerStatus(data.engine.power);
   updateModelToggle(data);
-  $('#lifecycle-info').textContent=data.engine.error|| (data.engine.state==='loading'?`正在加载，已用时 ${data.engine.elapsed} 秒，可取消并释放。` :data.engine.state==='ready'?'模型上下文已就绪。卸载会退出本工作台的推理进程，释放其内存和显存。':'勾选「预加载权重到内存」后加载整套模型，减少首次使用时读取权重的等待。');
+  $('#lifecycle-info').textContent=data.engine.error|| (weights?`${weights.label} · ${weightUsage}`:data.engine.state==='loading'?`正在加载，已用时 ${data.engine.elapsed} 秒，可取消并释放。` :data.engine.state==='ready'?'模型上下文已就绪。卸载会退出本工作台的推理进程，释放其内存和显存。':'勾选「预加载权重到内存」后加载整套模型，减少首次使用时读取权重的等待。');
   updateBitDepth(data);
 }
 function updateModelToggle(data) {
@@ -490,9 +634,8 @@ function updateModelToggle(data) {
     unloadButton.disabled=busy||!releasable;
     unloadButton.textContent=engine==='loading'?'取消并释放':'卸载模型';
   }
-  const custom=data.models.components.some(m=>m.weight_placement==='custom');
   const componentNote=data.models.individual_preload_supported?'下方可单独加载或释放组件，临时腾出内存 / 显存；其他组件保持不变。下次生成时按需重新加载。':'当前运行库不支持独立组件操作，请使用整套卸载。';
-  $('#studio-model-note').textContent=componentNote+(custom?' 当前使用自定义权重分配。':' 默认权重放在系统内存，GPU 按需计算。');
+  $('#studio-model-note').textContent=componentNote;
   const operation=data.engine.component_operation;
   const component=data.models.components.find(m=>m.key===operation?.key)?.label||'组件';
   const reason=!state.connected?'连接中断，正在重新同步；暂不能操作模型':state.modelActionBusy?'正在发送模型操作，请稍候':data.engine.active_job?'正在生成，完成或取消任务后可操作模型':data.engine.queued?'有任务排队，请等待完成或取消任务':operation?`正在${operation.action==='release'?'释放':'加载'}${component}，已用 ${data.engine.elapsed||0} 秒；完成后按钮自动恢复`:engine==='loading'?`正在加载模型，已用 ${data.engine.elapsed||0} 秒；可取消加载并释放`:data.engine.error?`上次操作失败：${data.engine.error}`:'模型状态已同步，可按组件加载或释放';
@@ -584,10 +727,21 @@ function renderJobs(jobs) {
   if(newlyCompleted){refreshImages().catch(e=>toast(e.message));if(newlyCompleted.image_ids?.length)preview(newlyCompleted.image_ids[0]).catch(e=>toast(e.message));}
 }
 
+function syncResidencyOptions(form) {
+  const resident=form.elements.resident_weights.checked;
+  for(const name of ['keep_loaded','eager_load']){
+    form.elements[name].disabled=resident;
+    if(resident)form.elements[name].checked=true;
+  }
+}
+for(const form of [$('#load-form'),$('#settings-form')]){
+  form.elements.resident_weights.addEventListener('change',()=>syncResidencyOptions(form));
+}
 function fillSettings() {
   const form=$('#settings-form');
   Object.entries(state.settings).forEach(([key,value])=>{const el=form.elements.namedItem(key);if(el){if(el.type==='checkbox')el.checked=value;else el.value=value;}});
   const m=state.settings.diffusion_model.match(/Q[46]_K/i)?.[0];
+  syncResidencyOptions(form);
   $('#model-choice').value=m||'Q6_K';
   fillLoadForm();
 }
@@ -600,6 +754,8 @@ function fillLoadForm() {
   form.elements.text_encoder_cpu.checked=!!state.settings.text_encoder_cpu;
   form.elements.keep_loaded.checked=!!state.settings.keep_loaded;
   form.elements.eager_load.checked=!!state.settings.eager_load;
+  form.elements.resident_weights.checked=!!state.settings.resident_weights;
+  syncResidencyOptions(form);
 }
 function loadFormSettings() {
   const form=$('#load-form');
@@ -611,6 +767,7 @@ function loadFormSettings() {
     extra_args:form.elements.extra_args.value.trim(),
     vae_cpu:form.elements.vae_cpu.checked,
     text_encoder_cpu:form.elements.text_encoder_cpu.checked,
+    resident_weights:form.elements.resident_weights.checked,
     keep_loaded:form.elements.keep_loaded.checked,
     eager_load:form.elements.eager_load.checked};
 }
@@ -638,12 +795,39 @@ async function refreshVault() {
   $('#vault-key-clear').classList.toggle('hidden',!status.key_saved);
   $('#vault-key-change').textContent=status.key_saved?'更换密码':'设置密码';
   state.vaultKeySaved=!!status.key_saved;
+  const known=new Set(files.map(f=>f.id));
+  for(const id of [...state.vaultSelected])if(!known.has(id))state.vaultSelected.delete(id);
+  $('#vault-toolbar').classList.toggle('hidden',!files.length);
   $('#vault-grid').innerHTML=files.map(f=>{
-    const state=f.state||'legacy';
-    const note=state==='secure'?(status.key_saved?'已保存密码 · 点击即可查看':'需要输入密码查看'):state==='unreadable'?'旧文件无法解锁 · 仅保留加密文件':'等待升级为统一密码';
-    const label=state==='secure'?(status.key_saved?'查看':'输入密码查看'):state==='unreadable'?'无法解锁':'等待升级';
-    return `<article class="panel vault-card"><span>◇</span><h3>加密作品 · ${f.id.slice(0,8)}</h3><p>${date(f.created)}<br>${(f.size/1024/1024).toFixed(1)} MiB · ${note}</p><button class="button subtle" data-action="unlock" data-id="${f.id}" ${state==='secure'?'':'disabled'}>${label}</button></article>`;
+    const itemState=f.state||'legacy';
+    const note=itemState==='secure'?(status.key_saved?'已保存密码 · 点击即可查看':'需要输入密码查看'):itemState==='unreadable'?'旧文件无法解锁 · 仅保留加密文件':'等待升级为统一密码';
+    const label=itemState==='secure'?(status.key_saved?'查看':'输入密码查看'):itemState==='unreadable'?'无法解锁':'等待升级';
+    const picked=state.vaultSelected.has(f.id);
+    return `<article class="panel vault-card${picked?' is-picked':''}"><label class="vault-pick" title="选择这个加密文件"><input type="checkbox" data-vault-pick="${f.id}" ${picked?'checked':''} aria-label="选择加密作品 ${f.id.slice(0,8)}"></label><span>◇</span><h3>加密作品 · ${f.id.slice(0,8)}</h3><p>${date(f.created)}<br>${(f.size/1024/1024).toFixed(1)} MiB · ${note}</p><div class="vault-card-actions"><button class="button subtle" data-action="unlock" data-id="${f.id}" ${itemState==='secure'?'':'disabled'}>${label}</button><button class="button subtle vault-delete" type="button" data-action="vault-delete" data-id="${f.id}">删除</button></div></article>`;
   }).join('')||empty('私密文件夹还是空的','在图片上点击「加密」并设置密码。','◇');
+  renderVaultSelection();
+}
+function renderVaultSelection() {
+  const boxes=$$('#vault-grid [data-vault-pick]');
+  const total=boxes.length;
+  const picked=total?boxes.filter(box=>box.checked).length:0;
+  $('#vault-select-all').checked=!!total&&picked===total;
+  $('#vault-pick-status').textContent=total?`已选 ${picked} / ${total} 个加密文件`:'';
+  $('#vault-delete-picked').disabled=!picked;
+  $('#vault-delete-picked').textContent=picked?`删除选中（${picked}）`:'删除选中';
+}
+async function deleteVaultEntries(ids) {
+  const list=[...new Set(ids)].filter(Boolean);
+  if(!list.length)return;
+  const hint=list.length===1
+    ?'删除这个私密文件？密文会从本机移除，且无法恢复（不经过回收站）。'
+    :`删除选中的 ${list.length} 个私密文件？密文会从本机移除，且无法恢复（不经过回收站）。`;
+  if(!confirm(hint))return;
+  const result=list.length===1?await api(`/vault/${list[0]}`,{method:'DELETE'}):await api('/vault/delete',{method:'POST',body:{ids:list}});
+  list.forEach(id=>state.vaultSelected.delete(id));
+  await refreshVault();
+  const failed=result.failed?.length?`，${result.failed.length} 个失败：${result.failed.map(f=>f.error).join('；')}`:'';
+  toast(`已删除 ${list.length} 个私密文件${failed}。密文已从本机移除，无法恢复`);
 }
 $('#vault-key-change').addEventListener('click',()=>passwordDialog(state.vaultKeySaved?'rekey':'setup'));
 $('#vault-key-clear').addEventListener('click',safe(async()=>{
@@ -652,6 +836,23 @@ $('#vault-key-clear').addEventListener('click',safe(async()=>{
   await refreshVault();
   toast('已清除保存的密码');
 }));
+$('#vault-grid').addEventListener('change',event=>{
+  const box=event.target.closest('[data-vault-pick]');if(!box)return;
+  if(box.checked)state.vaultSelected.add(box.dataset.vaultPick);else state.vaultSelected.delete(box.dataset.vaultPick);
+  box.closest('.vault-card')?.classList.toggle('is-picked',box.checked);
+  renderVaultSelection();
+});
+$('#vault-select-all').addEventListener('change',event=>{
+  const boxes=$$('#vault-grid [data-vault-pick]');
+  state.vaultSelected.clear();
+  boxes.forEach(box=>{
+    box.checked=event.target.checked;
+    if(event.target.checked)state.vaultSelected.add(box.dataset.vaultPick);
+    box.closest('.vault-card')?.classList.toggle('is-picked',event.target.checked);
+  });
+  renderVaultSelection();
+});
+$('#vault-delete-picked').addEventListener('click',safe(()=>deleteVaultEntries([...state.vaultSelected])));
 async function finishEncryption(id) {
   state.selected.delete(id);updateCompare();
   $('#image-dialog').close();$('#image-detail').replaceChildren();
@@ -693,6 +894,8 @@ async function runEncrypt(id) {
   await finishEncryption(id);
 }
 
+/* ===== 创作助手已停用（2026-12-09 主人要求）：以下整段逻辑连同监听器、初始化调用一起注释。
+   恢复方式：删掉本注释块的起止标记，以及 index.html 里对应的注释包裹。 =====
 // ── 创作助手 ──────────────────────────────────────────────
 const assistant={config:null,messages:[],controller:null,busy:false,attachment:null,following:true};
 const CONTEXT_LIMIT=60000; // 与后端 ChatRequest 的字符上限保持一致
@@ -845,6 +1048,7 @@ async function sendAssistant() {
     scrollAssistant();
   }
 }
+/* ===== 创作助手逻辑注释结束 ===== */
 
 document.addEventListener('click',safe(async event=>{
   const nav=event.target.closest('[data-view],[data-go]');if(nav){navigate(nav.dataset.view||nav.dataset.go);return;}
@@ -872,8 +1076,29 @@ document.addEventListener('click',safe(async event=>{
       toast(operation==='load'?'开始加载所选组件权重':'开始释放所选组件权重');
     });
   }
-  if(action==='detail')await detail(id);
+  if(action==='detail'||action==='edit-tags'){await detail(id,action==='edit-tags');return;}
   if(action==='preview'){navigate('studio');await preview(id);}
+  if(action==='cycle-grade'){
+    const order=['A','B','C','D','E'];
+    const current=(button.dataset.grade||'E').toUpperCase();
+    const next=order[(order.indexOf(current)+1)%order.length];
+    await api(`/images/${id}/grade`,{method:'PUT',body:{grade:next}});
+    await refreshImages();
+    toast(`已改为 ${next} 级`);
+    return;
+  }
+  if(action==='filter-tag'){
+    const name=button.dataset.tag;
+    if(state.view!=='gallery'){
+      navigate('gallery',{category:button.dataset.parent,tag:name});
+      return;
+    }
+    selectCategory(button.dataset.parent);
+    if(state.tags.has(name))state.tags.delete(name);
+    else state.tags.add(name);
+    await refreshGallery();
+    return;
+  }
   if(action==='favorite'||action==='tag'){
     if(state.tagPending?.has(id))return;
     (state.tagPending??=new Set()).add(id);
@@ -883,7 +1108,12 @@ document.addEventListener('click',safe(async event=>{
     const tag=action==='favorite'?(button.dataset.tag==='favorite'?'none':'favorite'):button.dataset.tag;
     try{
       await api(`/images/${id}/tag`,{method:'PUT',body:{tag}});await refreshImages();
-      if($('#image-dialog').open&&$('#image-dialog').dataset.id===id)await detail(id);
+      if($('#image-dialog').open&&$('#image-dialog').dataset.id===id){
+        const image=await api('/images/'+id);
+        if($('#image-dialog').open&&$('#image-dialog').dataset.id===id){
+          $('#image-detail .detail-actions').innerHTML=imageActionsMarkup(image);
+        }
+      }
       if(restoreFocus){
         const focusRoot=document.querySelector('dialog[open]')||document.querySelector('.view.active');
         const replacement=$$('[data-action]',focusRoot).find(el=>el.dataset.id===id&&el.dataset.action===action&&el.dataset.tagKind===button.dataset.tagKind);
@@ -899,6 +1129,11 @@ document.addEventListener('click',safe(async event=>{
     await api('/images/'+id,{method:'DELETE'});$('#image-dialog').close();state.selected.delete(id);updateCompare();await refreshImages();toast('已移入回收站，可恢复');
   }
   if(action==='restore'){await api(`/images/${id}/restore`,{method:'POST'});await refreshImages();toast('图片已恢复');}
+  if(action==='purge'){
+    if(!confirm('彻底删除这张图片？不经过回收站，无法恢复。'))return;
+    await api(`/images/${id}/purge`,{method:'DELETE'});await refreshImages();toast('已彻底删除，无法恢复');
+  }
+  if(action==='vault-delete'){await deleteVaultEntries([id]);}
   if(action==='use-preset'){const presets=await api('/presets');const preset=presets.find(p=>p.id===id);if(!preset)throw new Error('该预设已不存在');restoreConfig(preset.config);$('#preset-menu').classList.add('hidden');}
   if(action==='delete-preset'){if(!confirm('删除这组参数预设？'))return;await api('/presets/'+id,{method:'DELETE'});await refreshPresetCount();await renderPresetMenu();if(state.view==='favorites')await refreshFavorites();}
   if(action==='cancel'){
@@ -1018,6 +1253,58 @@ $('#canvas-props-copy').addEventListener('click',safe(async()=>{
 $('#preview-download').addEventListener('click',()=>{if(state.preview){const a=document.createElement('a');a.href=`/api/images/${state.preview.id}/file?download=true`;a.click();}});
 $('#rescan').addEventListener('click',safe(async()=>{const b=$('#rescan');b.disabled=true;try{const r=await api('/gallery/scan',{method:'POST'});await refreshImages();toast(`已扫描 ${r.count} 张图片${r.errors.length?'，'+r.errors.length+' 个文件无法读取':''}`);}finally{b.disabled=false;}}));
 $('#gallery-filters').addEventListener('click',safe(async event=>{const b=event.target.closest('[data-filter]');if(!b)return;state.filter=b.dataset.filter;$$('[data-filter]').forEach(x=>x.classList.toggle('selected',x===b));await refreshGallery();}));
+$('#category-filters').addEventListener('click',safe(async event=>{const b=event.target.closest('[data-category]');if(!b)return;selectCategory(b.dataset.category);await refreshGallery();}));
+$('#tag-filters').addEventListener('click',safe(async event=>{const b=event.target.closest('[data-tag]');if(!b)return;const name=b.dataset.tag;if(state.tags.has(name))state.tags.delete(name);else state.tags.add(name);await refreshGallery();}));
+$('#image-dialog').addEventListener('click',safe(event=>{
+  const button=event.target.closest('#tag-class-picker [data-class]');
+  if(!button||!state.tagEditing)return;
+  state.tagEditing.category=button.dataset.class;
+  $('#tag-save-status').textContent='';
+  renderTagEditor();
+  $('#tag-class-picker [aria-pressed="true"]')?.focus({preventScroll:true});
+}));
+$('#image-dialog').addEventListener('change',safe(event=>{
+  const box=event.target.closest('#tag-editor input[type=checkbox]');
+  if(!box||!state.tagEditing)return;
+  if(box.checked)state.tagEditing.tags.add(box.value);
+  else state.tagEditing.tags.delete(box.value);
+  $('#tag-save-status').textContent='';
+  updateEditingCount();
+}));
+$('#image-dialog').addEventListener('submit',safe(async event=>{
+  if(event.target.id!=='tag-form')return;
+  event.preventDefault();
+  const edit=state.tagEditing;
+  const fields=event.target.querySelector('fieldset');
+  if(!edit||fields.disabled)return;
+  const belongs=name=>edit.taxonomy.parents.get(name)===edit.category;
+  const tags=[...edit.originalTags.filter(name=>!belongs(name)), ...[...edit.tags].filter(belongs)];
+  fields.disabled=true;
+  try{
+    const saved=await api(`/images/${edit.id}/taxonomy`,{method:'PUT',body:{category:edit.category,tags}});
+    if(state.tagEditing===edit){
+      edit.originalTags=saved.tags;
+      edit.tags=new Set(saved.tags);
+      $('#tag-save-status').textContent=`已保存 · ${saved.category} ${CLASS_LABELS[saved.category]||''}`;
+    }
+    await refreshImages();
+    if(state.tagEditing===edit && state.view==='gallery' && state.tagData){
+      edit.taxonomy=state.tagData;
+      renderTagEditor();
+    }
+  }finally{fields.disabled=false;}
+}));
+$('#regrade').addEventListener('click',safe(async()=>{const b=$('#regrade');b.disabled=true;try{const r=await api('/gallery/relabel',{method:'POST'});await refreshImages();toast(`已重新标注 ${r.total} 张：A ${r.counts.A||0} · B ${r.counts.B||0} · C ${r.counts.C||0} · X ${r.counts.X||0}`);}finally{b.disabled=false;}}));
+$('#trash-clear').addEventListener('click',safe(async()=>{
+  if(!confirm('清空回收站？里面的图片会被永久删除，无法恢复。'))return;
+  const button=$('#trash-clear');button.disabled=true;
+  try{
+    const result=await api('/gallery/trash/clear',{method:'POST'});
+    await refreshImages();
+    const failed=result.failed?.length?`，${result.failed.length} 个失败`:'';
+    toast(`已清空回收站：永久删除 ${result.purged} 张${result.orphans?`，清掉 ${result.orphans} 个残留文件`:''}${failed}`);
+  } finally { button.disabled=false; }
+}));
 $('#gallery-search').addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>refreshGallery().catch(e=>toast(e.message)),200);});
 $('#open-compare').addEventListener('click',safe(compare));$('#clear-compare').addEventListener('click',()=>{state.selected.clear();updateCompare();});
 async function submitLoad(){
@@ -1051,9 +1338,9 @@ $('#model-toggle').addEventListener('click',safe(async()=>{
 }));
 for(const selector of ['#quick-release','#studio-model-release','#engine-unload'])$(selector).addEventListener('click',safe(()=>modelAction(releaseModels)));
 $('#studio-model-load').addEventListener('click',safe(()=>modelAction(async()=>{
-  await api('/models/load',{method:'POST',body:{...state.settings,eager_load:true}});
-  state.settings=await api('/settings');fillSettings();fillLoadForm();
-  await refreshStatus();toast('开始预加载整套权重，可取消并释放');
+  const result=await api('/models/load',{method:'POST'});
+  await refreshStatus();
+  toast(result.reused?'已复用当前模型':'正在按已保存的设置加载模型');
 })));
 $('#settings-form').addEventListener('submit',safe(async event=>{
   event.preventDefault();const form=event.target;const values={...state.settings};
@@ -1108,6 +1395,7 @@ $('#vault-migration-form').addEventListener('submit',async event=>{
 });
 $('#password-dialog').addEventListener('close',clearVaultPasswords);
 $('#private-dialog').addEventListener('close',()=>{$('#private-preview').replaceChildren();});
+/* ===== 创作助手监听器已停用（2026-12-09 主人要求） =====
 $('#assistant-config-toggle').addEventListener('click',()=>toggleAssistantConfig());
 $('#assistant-config').addEventListener('submit',safe(async event=>{
   event.preventDefault();
@@ -1175,6 +1463,8 @@ $('#assistant-log').addEventListener('click',safe(async event=>{
   prompt.value=text.trim();updatePromptCount();prompt.focus();
   toast('已填入画面描述，核对参数后即可生成');
 }));
+===== 创作助手监听器注释结束 ===== */
+
 // 闭合的 details 里的必填项无法获得焦点，提交前先展开。
 $('#generation-form').addEventListener('invalid',event=>{const box=event.target.closest('details');if(box&&!box.open)box.open=true;},true);
 document.addEventListener('visibilitychange',()=>{if(document.hidden){$('#private-dialog').close();$('#password-dialog').close();clearVaultPasswords();}});
@@ -1214,8 +1504,9 @@ async function init() {
   try{
     state.token=(await api('/session')).token;
     state.settings=await api('/settings');fillSettings();
-    try{await loadAssistant();}catch{$('#assistant-status').textContent='助手接口不可用';$('#assistant-status').className='warn';}
-    updateAssistantCount();updateContextRing();updateJump();
+    // 创作助手已停用（2026-12-09 主人要求）：不再读取助手配置、也不初始化对话区。
+    // try{await loadAssistant();}catch{$('#assistant-status').textContent='助手接口不可用';$('#assistant-status').className='warn';}
+    // updateAssistantCount();updateContextRing();updateJump();
     navigate(location.hash.slice(1)||'studio');
     await poll();
     const scan=await api('/gallery/scan',{method:'POST'});await refreshImages();

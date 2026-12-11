@@ -246,3 +246,85 @@ body.light .canvas-props-toggle{background:#ffffffd9}
 .blindbox-dialog{width:min(620px,90vw);max-height:90vh}
 .blindbox-dialog img{max-height:58vh;margin-bottom:12px}
 @media(max-width:720px){.blindbox-result{grid-template-columns:1fr}.blindbox-result img{max-height:340px}}
+
+
+/* ── 私密库：多选与删除 ── */
+.vault-toolbar{display:flex;align-items:center;gap:16px;padding:12px 18px;margin-top:25px}
+.vault-toolbar .check-row{margin:0;white-space:nowrap}
+.vault-toolbar .vault-pick-status{margin-left:auto;font-size:11px;color:var(--muted)}
+.vault-toolbar .vault-delete{color:#f19999;border-color:#854e55}
+body.light .vault-toolbar .vault-delete{color:#a52b40;border-color:#d7a5af}
+.vault-toolbar .vault-delete:disabled{opacity:.45}
+.vault-grid{margin-top:14px}
+.vault-card{position:relative}
+.vault-card.is-picked{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.vault-pick{position:absolute;top:16px;right:16px;display:flex;align-items:center;justify-content:center;width:24px;height:24px;background:#17171b9e;border-radius:6px;cursor:pointer}
+.vault-pick input{accent-color:var(--accent);width:14px;height:14px;margin:0}
+.vault-card-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.vault-card-actions .vault-delete{color:#f19999;border-color:#854e55}
+body.light .vault-card-actions .vault-delete{color:#a52b40;border-color:#d7a5af}
+
+/* ── 回收站：彻底删除 ── */
+.trash-actions{display:flex;gap:7px;margin-top:10px;flex-wrap:wrap}
+.trash-actions .button{flex:1;min-width:0}
+#trash-clear{margin-left:auto}
+/* ---- 字母标签（快速诊断） ---- */
+.grade-filters{display:flex;gap:3px;background:var(--panel);border:1px solid var(--border);border-radius:7px;padding:4px;margin:-10px 0 18px;width:max-content;max-width:100%;overflow:auto}
+.grade-badges{display:inline-flex;gap:4px;align-items:center;margin-left:6px}
+.grade-badge{display:inline-grid;place-items:center;min-width:17px;height:17px;padding:0 4px;border-radius:4px;font-size:9px;font-weight:700;background:var(--inset);border:1px solid var(--border);color:var(--muted)}
+.grade-badge.grade-a{background:#e0525222;border-color:#e0525266;color:#ff7b7b}
+.grade-badge.grade-b{background:#e08a2e22;border-color:#e08a2e66;color:#ffb15e}
+.grade-badge.grade-c{background:#d6b68218;border-color:#d6b68255;color:#e3c68e}
+.grade-badge.grade-d{background:#7aa9e022;border-color:#7aa9e066;color:#9cc4ff}
+.grade-badge.grade-e{background:#72d3b318;border-color:#72d3b355;color:#8fe3c5}
+.grade-badge.grade-f{background:#e0525233;border-color:#e0525299;color:#ff9090}
+/* ---- 标签体系（大类 + 多标签） ---- */
+.taxonomy-badges{display:inline-flex;flex-wrap:wrap;gap:3px;align-items:center;margin:4px 0 0}
+.category-badge{display:inline-flex;align-items:center;gap:3px;height:18px;padding:0 6px;border-radius:5px;font-size:10px;font-weight:700;border:1px solid var(--border);background:var(--inset);color:var(--muted);cursor:pointer}
+.category-badge.category-a{background:#72d3b318;border-color:#72d3b355;color:#8fe3c5}
+.category-badge.category-b{background:#d6b68218;border-color:#d6b68255;color:#e3c68e}
+.category-badge.category-c{background:#e08a2e22;border-color:#e08a2e66;color:#ffb15e}
+.category-badge.category-d{background:#e0525222;border-color:#e0525266;color:#ff7b7b}
+.tag-chip{display:inline-flex;align-items:center;gap:4px;height:18px;padding:0 6px;border-radius:999px;font-size:10px;background:var(--inset);border:1px solid var(--border);color:var(--muted);cursor:pointer;white-space:nowrap}
+.tag-chip:hover{color:var(--text);border-color:var(--accent)}
+.tag-chip.is-active{background:#7aa9e033;border-color:#7aa9e099;color:#cfe4ff}
+.tag-chip small{opacity:.6;font-size:9px}
+.tag-chip.muted{opacity:.6;cursor:default}
+.tag-edit{width:18px;height:18px;border-radius:4px;border:1px solid var(--border);background:var(--inset);color:var(--muted);font-size:10px;line-height:1;cursor:pointer}
+.tag-filters{display:flex;flex-wrap:wrap;gap:4px;margin:-8px 0 10px;max-height:96px;overflow:auto}
+#tag-form{padding-bottom:16px;margin-bottom:16px;border-bottom:1px solid var(--border)}
+#dialog-title{min-width:0;overflow-wrap:anywhere}
+#tag-form fieldset{border:0;padding:0;margin:0;min-width:0}
+#tag-form legend{padding:0;margin-bottom:8px;font-weight:600}
+#tag-form .detail-subtags{margin-top:10px}
+#tag-form summary{cursor:pointer}
+#tag-editor{max-height:24vh;overflow:auto;margin-top:8px;padding-right:4px}
+.classification-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px}
+@media(min-width:781px){#image-detail .detail-preview{position:sticky;top:54px;align-self:start;height:calc(90vh - 60px);min-height:0}}
+.tag-group{margin-bottom:12px}
+#tag-editor summary{cursor:pointer;font-size:12px;color:var(--muted);margin-bottom:8px}
+.tag-group h4{margin:0 0 6px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.tag-group-items{display:flex;flex-wrap:wrap;gap:5px}
+.tag-check{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:6px;border:1px solid var(--border);background:var(--inset);font-size:11px;cursor:pointer}
+.tag-check input{accent-color:var(--accent)}
+.tag-check small{opacity:.55;font-size:9px}
+
+/* 2026-12-09 模型与组件改成 2×2 块状布局（主人要求：改成块，不再是竖排一列） */
+.studio-settings-column .studio-components{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0}
+.studio-settings-column .studio-component{padding:10px 11px}
+.studio-settings-column .studio-component h3{font-size:12px;margin-bottom:3px}
+.studio-settings-column .studio-component .badge{display:inline-block;margin-bottom:5px;font-size:8px;padding:2px 7px}
+.studio-settings-column .studio-component .small{font-size:9px;line-height:1.5}
+.studio-settings-column .studio-component .component-actions{flex-direction:column;gap:5px;margin-top:7px}
+.studio-settings-column .studio-component .button{width:100%;padding:5px 6px;font-size:10px;white-space:normal}
+
+/* 2026-12-09 性能显示与加载模型左右分开；面板放整页最下面（studio-grid 之后），左＝加载模型，右＝性能显示 */
+.studio-model-wide{margin:24px 0 0;padding:18px 20px}
+.studio-model-wide .studio-model-heading{margin-bottom:12px}
+.studio-model-wide-body{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,.6fr);gap:20px;align-items:start}
+.studio-model-load{min-width:0}
+.studio-model-load .studio-components{grid-template-columns:repeat(2,minmax(0,1fr));margin:12px 0 0}
+.studio-model-perf{min-width:0;padding:13px 15px;border:1px solid var(--border);border-radius:8px;background:var(--inset);display:flex;flex-direction:column;gap:8px}
+.studio-model-perf-title{font-size:12px;color:var(--muted);font-weight:500;letter-spacing:.04em}
+.studio-model-perf .studio-resource-meters{margin:0}
+@media(max-width:1280px){.studio-model-wide-body{grid-template-columns:1fr}}

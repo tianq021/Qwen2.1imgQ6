@@ -20,7 +20,7 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .engine import Engine, extra_tokens, model_status
+from .engine import Engine, extra_tokens, model_status, same_context
 from .storage import ROOT, Store
 from .png16 import read_header
 from .resources import resource_snapshot
@@ -44,6 +44,9 @@ class Generation(BaseModel):
     sampler: Literal['euler', 'euler_a', 'heun', 'dpm++2m'] = 'euler'
     scheduler: Literal['default', 'simple', 'discrete', 'karras'] = 'default'
     vae_tiling: bool = True
+    diffusion_filename: str | None = Field(
+        default=None, max_length=255, pattern=r'^[^<>:"/\\|?*\x00-\x1f]+\.(?i:gguf)$',
+        exclude_if=lambda name: name is None)
     output_bit_depth: Literal[8, 16] = 8
     input_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     content_confirmed: bool = False
@@ -64,6 +67,8 @@ class Settings(BaseModel):
     max_vram: float = Field(default=6.0, ge=1, le=8)
     text_encoder_cpu: bool = True
     vae_cpu: bool = False
+    offload_to_cpu: bool = False
+    resident_weights: bool = False
     keep_loaded: bool = True
     eager_load: bool = False
     battery_protection: bool = True
@@ -137,8 +142,12 @@ class VaultRekey(VaultAction):
     current_password: str | None = Field(default=None, max_length=256)
 
 
+class VaultBulkDelete(BaseModel):
+    ids: list[str] = Field(min_length=1, max_length=200)
+
+
 MODEL_KEYS = ('diffusion_model', 'text_encoder', 'vae', 'vision', 'max_vram',
-              'text_encoder_cpu', 'vae_cpu', 'keep_loaded', 'eager_load', 'extra_args')
+              'text_encoder_cpu', 'vae_cpu', 'offload_to_cpu', 'resident_weights', 'keep_loaded', 'eager_load', 'extra_args')
 
 
 class ProfileIn(BaseModel):
@@ -193,7 +202,8 @@ def create_app(root=ROOT):
 
     @app.exception_handler(KeyError)
     async def missing(request, exc):
-        return JSONResponse({'detail': str(exc)}, status_code=404)
+        detail = exc.args[0] if exc.args and isinstance(exc.args[0], str) else str(exc)
+        return JSONResponse({'detail': detail}, status_code=404)
 
     @app.exception_handler(RuntimeError)
     async def engine_error(request, exc):
@@ -222,9 +232,10 @@ def create_app(root=ROOT):
         if engine.active or engine.state == 'loading' or engine.component_operation or not engine.pending.empty():
             raise ValueError('生成或加载期间不能修改模型设置')
         store.within(store.root / value.output_directory)
-        if engine.state == 'ready':
+        settings = value.model_dump()
+        if engine.state == 'ready' and not same_context(settings, engine.loaded_settings):
             engine.unload()
-        store.save_settings(value.model_dump())
+        store.save_settings(settings)
         return {'saved': True}
 
     @app.post('/api/models/load')
@@ -258,8 +269,32 @@ def create_app(root=ROOT):
         return store.scan()
 
     @app.get('/api/images')
-    def images(tag: str = 'all', q: str = ''):
-        return store.images(tag, q)
+    def images(tag: str = 'all', q: str = '', grade: str = '', category: str = '', tags: str = ''):
+        return store.images(tag, q, grade, category, tags)
+
+    @app.post('/api/gallery/regrade')
+    def regrade():
+        return store.regrade_all()
+
+    @app.post('/api/gallery/relabel')
+    def relabel():
+        return store.relabel_all()
+
+    @app.get('/api/gallery/grades')
+    def grades():
+        return store.grade_counts()
+
+    @app.get('/api/gallery/taxonomy')
+    def taxonomy(tag: str = 'all'):
+        return store.taxonomy_counts(tag)
+
+    @app.put('/api/images/{identity}/taxonomy')
+    def set_taxonomy(identity: str, value: dict):
+        return store.set_taxonomy(identity, value.get('category'), value.get('tags'))
+
+    @app.put('/api/images/{identity}/grade')
+    def set_grade(identity: str, value: dict):
+        return store.set_grade(identity, value.get('grade', ''))
 
     @app.get('/api/images/{identity}')
     def image_detail(identity: str):
@@ -379,7 +414,7 @@ def create_app(root=ROOT):
     def submit_generation(value: Generation, *, metadata=None):
         if not value.content_confirmed:
             raise ValueError('请确认遵守内容约定')
-        if re.search(r'肢解|血腥内脏|伪造证件|冒充真人|\b(dismemberment)\b', value.prompt, re.I):
+        if re.search(r'伪造证件|冒充真人', value.prompt, re.I):
             raise ValueError('提示词触发已约定的内容限制，请修改')
         if value.input_id and not (store.data / 'inputs' / f'{value.input_id}.png').is_file():
             raise ValueError('参考图不存在，请重新上传')
@@ -482,6 +517,22 @@ def create_app(root=ROOT):
             return secure_vault.unlock(identity, value.password if value else None)
         except InvalidTag:
             raise ValueError('密码错误或文件已损坏') from None
+
+    @app.delete('/api/images/{identity}/purge')
+    def purge_image(identity: str):
+        return store.purge(identity)
+
+    @app.post('/api/gallery/trash/clear')
+    def clear_trash():
+        return store.purge_trash()
+
+    @app.post('/api/vault/delete')
+    def delete_vault_entries(value: VaultBulkDelete):
+        return secure_vault.delete_many(value.ids)
+
+    @app.delete('/api/vault/{identity}')
+    def delete_vault_entry(identity: str):
+        return secure_vault.delete(identity)
 
     @app.get('/')
     def index():

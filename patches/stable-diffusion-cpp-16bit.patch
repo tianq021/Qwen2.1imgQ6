@@ -487,10 +487,18 @@ index 0929f60..e958f93 100644
                                       int target_width  = -1,
                                       int target_height = -1,
 diff --git a/src/model_manager.cpp b/src/model_manager.cpp
-index 4562ebd..087d13a 100644
+index 4562ebd..682d89a 100644
 --- a/src/model_manager.cpp
 +++ b/src/model_manager.cpp
-@@ -422,6 +422,82 @@ bool ModelManager::validate_registered_tensors() {
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstdlib>
+ #include <iterator>
+ #include <mutex>
+ #include <tuple>
+@@ -422,6 +423,82 @@ bool ModelManager::validate_registered_tensors() {
      return ok;
  }
  
@@ -573,7 +581,7 @@ index 4562ebd..087d13a 100644
  bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*>& states) {
      std::vector<TensorState*> need_load;
      need_load.reserve(states.size());
-@@ -498,7 +574,7 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
+@@ -498,7 +575,7 @@ bool ModelManager::load_tensors_to_params_backend(const std::vector<TensorState*
  }
  
  bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorState*>& states) {
@@ -582,7 +590,7 @@ index 4562ebd..087d13a 100644
      for (TensorState* state : states) {
          if (state == nullptr || should_ignore(*state) || is_optional_missing_tensor(state->name)) {
              continue;
-@@ -524,12 +600,12 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
+@@ -524,12 +601,12 @@ bool ModelManager::stage_tensors_to_compute_backend(const std::vector<TensorStat
          if (staging_buft == nullptr) {
              staging_buft = ggml_backend_get_default_buffer_type(state->compute_backend);
          }
@@ -598,7 +606,7 @@ index 4562ebd..087d13a 100644
          const std::vector<TensorState*>& target_states = pair.second;
          if (target_states.empty()) {
              continue;
-@@ -867,7 +943,7 @@ bool ModelManager::can_mmap_storage(const TensorState& state) const {
+@@ -867,7 +944,7 @@ bool ModelManager::can_mmap_storage(const TensorState& state) const {
  
  bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                                          std::vector<ParamsStorageBlock*>& created_storage_blocks) {
@@ -607,7 +615,7 @@ index 4562ebd..087d13a 100644
      for (TensorState* state : states) {
          if (state == nullptr || state->tensor == nullptr) {
              continue;
-@@ -876,11 +952,11 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
+@@ -876,11 +953,11 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
          if (params_buft == nullptr) {
              return false;
          }
@@ -621,6 +629,28 @@ index 4562ebd..087d13a 100644
          const std::vector<TensorState*>& states = pair.second;
          size_t alignment                        = ggml_backend_buft_get_alignment(params_buft);
          size_t max_size                         = ggml_backend_buft_get_max_size(params_buft);
+@@ -1957,6 +2034,21 @@ bool ModelManager::ensure_compute_backend_capacity(
+         }
+     }
+ 
++    // Explicit resident runs may reclaim scratch buffers and redundant device
++    // copies above, but must never discard a weight's last in-memory copy.
++    static const bool resident_only = [] {
++        const char* value = std::getenv("SD_RESIDENT_WEIGHTS_ONLY");
++        return value != nullptr && std::string(value) == "1";
++    }();
++    if (resident_only) {
++        if (check_capacity(request, required_states).fits()) {
++            return true;
++        }
++        LOG_ERROR("Insufficient memory on %s: resident weights cannot be evicted to disk",
++                  ggml_backend_name(compute_backend));
++        return false;
++    }
++
+     // The loader retains mmap buffers after storage blocks are released, so
+     // demoting mapped states would only force duplicate allocations on reload.
+     std::unordered_set<TensorState*> mapped_states;
 diff --git a/src/model_manager.h b/src/model_manager.h
 index fdb1108..2ed9392 100644
 --- a/src/model_manager.h

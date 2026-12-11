@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -74,6 +75,11 @@ def extract_config(info, size):
     return config
 
 
+def category_code(key):
+    """Existing databases and taxonomy files use X for the fourth gallery class."""
+    return 'D' if key == 'X' else key
+
+
 class Store:
     def __init__(self, root=ROOT):
         self.root = Path(root).resolve()
@@ -95,6 +101,21 @@ class Store:
                 CREATE TABLE IF NOT EXISTS vault_secure (vault_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS private_jobs (job_id TEXT PRIMARY KEY);
             ''')
+            # 字母标签（用于快速诊断）：grade A-E 为内容分级，quality='F' 表示质量差。
+            # 2026-12-09 新增标签体系：category 为大类（A/B/C/X），tags 为 JSON 小标签数组。
+            for ddl in (
+                "ALTER TABLE images ADD COLUMN grade TEXT DEFAULT ''",
+                "ALTER TABLE images ADD COLUMN grade_reason TEXT DEFAULT ''",
+                "ALTER TABLE images ADD COLUMN quality TEXT DEFAULT ''",
+                "ALTER TABLE images ADD COLUMN quality_reason TEXT DEFAULT ''",
+                "ALTER TABLE images ADD COLUMN category TEXT DEFAULT ''",
+                "ALTER TABLE images ADD COLUMN tags TEXT DEFAULT '[]'",
+                "ALTER TABLE images ADD COLUMN taxonomy_locked INTEGER DEFAULT 0",
+            ):
+                try:
+                    db.execute(ddl)
+                except sqlite3.OperationalError:
+                    pass
         self.settings_path = self.data / 'settings.json'
         # 默认使用项目内 models/ 的相对位置，不写死任何本机路径；可由设置页或环境变量覆盖。
         models = ROOT / 'models'
@@ -105,11 +126,254 @@ class Store:
             text_encoder=os.environ.get('QWEN_TEXT_ENCODER', str(ROOT / 'models/Qwen3VL-8B-Instruct-Q4_K_M.gguf')),
             vae=os.environ.get('QWEN_VAE', str(vae if vae.is_file() else models / vae.name)),
             vision=os.environ.get('QWEN_VISION_MODEL', str(ROOT / 'models/mmproj-Qwen3VL-8B-Instruct-F16.gguf')),
-            max_vram=6.0, text_encoder_cpu=True, vae_cpu=False,
+            max_vram=6.0, text_encoder_cpu=True, vae_cpu=False, offload_to_cpu=False, resident_weights=False,
             keep_loaded=True, eager_load=False, battery_protection=True, output_directory='outputs',
             port=int(os.environ.get('QWEN_PORT', '17860')),
             extra_args='',
             assistant_url='https://api.deepseek.com', assistant_model='deepseek-flash')
+
+    # ---------------------------------------------------------------- 字母标签
+    # 主人 2026-12-08 定的分级：A 完全性器官露出/完全性暗示/猎奇；B 性行为；
+    # C 正常性暗示但不做爱不大露；D 内衣/少量露出；E 普通画面；F（quality）质量差。
+    GRADE_A = ('性器官', '性器', '露出性器', '全裸', '裸体', '赤裸',
+               '猎奇', '血腥', '血泊', '断肢', '伤口特写')
+    GRADE_B = ('做爱', '性交', '性行为', '口交', '自慰', '舔舐', '舔弄', '插入', '抽插',
+               '射精', '高潮', '喷水', '私处', '下体', '交合', '性爱')
+    GRADE_D = ('内衣', '蕾丝', '吊带', '丝袜', '高跟', '泳装', '浴巾', '浴衣', '睡袍',
+               '透明', '露肩', '露背', '露腰', '短裙', '紧身', '大腿',
+               '露点', '露胸', '乳房', '乳头')
+    GRADE_C = ('性感', '诱惑', '猫娘', '女仆', '床', '写真', '姿势', '氛围', '撩',
+               '半裸', '湿身', '浴')
+
+    def content_grade(self, prompt):
+        # 先剔除否定式（「无露点」「不露点」「无裸露」），避免把暗示向误判成 A。
+        p = (prompt or '')
+        for neg in ('无露点', '不露点', '无裸露', '不裸露', '没有露点'):
+            p = p.replace(neg, '')
+        for key in self.GRADE_A:
+            if key in p:
+                return 'A', '含「%s」' % key
+        for key in self.GRADE_B:
+            if key in p:
+                return 'B', '含「%s」' % key
+        for key in self.GRADE_D:
+            if key in p:
+                return 'D', '含「%s」' % key
+        for key in self.GRADE_C:
+            if key in p:
+                return 'C', '含「%s」' % key
+        return 'E', '普通画面'
+
+    def quality_grade(self, width, height, size):
+        short = min(width or 0, height or 0)
+        if short and short < 512:
+            return 'F', '短边 %d < 512' % short
+        if size and size < 60 * 1024:
+            return 'F', '文件过小，疑似生成失败'
+        return '', ''
+
+    def grade_counts(self):
+        with self.db() as db:
+            rows = db.execute('SELECT grade, COUNT(*) AS n FROM images WHERE deleted=0 GROUP BY grade').fetchall()
+            quality = db.execute("SELECT COUNT(*) FROM images WHERE deleted=0 AND quality='F'").fetchone()[0]
+        counts = {row['grade'] or 'E': row['n'] for row in rows}
+        counts['F'] = quality
+        return {'counts': counts, 'total': sum(counts.values())}
+
+    def regrade_all(self):
+        counts = {}
+        with self.lock, self.db() as db:
+            rows = db.execute('SELECT id, path, width, height, size, config FROM images').fetchall()
+            for row in rows:
+                try:
+                    prompt = (json.loads(row['config'] or '{}') or {}).get('prompt', '')
+                except (ValueError, TypeError):
+                    prompt = ''
+                grade, grade_reason = self.content_grade(prompt)
+                quality, quality_reason = self.quality_grade(row['width'], row['height'], row['size'])
+                db.execute('UPDATE images SET grade=?, grade_reason=?, quality=?, quality_reason=? WHERE id=?',
+                           (grade, grade_reason, quality, quality_reason, row['id']))
+                counts[grade] = counts.get(grade, 0) + 1
+        return {'counts': counts, 'total': sum(counts.values())}
+
+    def set_grade(self, identity, grade):
+        grade = str(grade or '').strip().upper()
+        if grade not in ('A', 'B', 'C', 'D', 'E'):
+            raise ValueError('等级只能是 A/B/C/D/E')
+        with self.lock, self.db() as db:
+            row = db.execute('SELECT id FROM images WHERE id=?', (identity,)).fetchone()
+            if not row:
+                raise KeyError(identity)
+            db.execute('UPDATE images SET grade=?, grade_reason=? WHERE id=?',
+                       (grade, '手动标注', identity))
+        return {'id': identity, 'grade': grade}
+
+    # ---------------------------------------------------------------- 标签体系
+    # 2026-12-09：标签是事实源；大类由标签的 hint/weight 按权重动态推导（层级法）。
+    # 大标签 = 维度（露出/服饰/癖好…），小标签 = 维度下的值；画质是独立维度。
+    def taxonomy(self):
+        try:
+            return json.loads((self.data / 'taxonomy.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {'classes': {}, 'dimensions': [], 'quality': {'tags': []},
+                    'display': {}, 'class_priority': ['X', 'C', 'B', 'A']}
+
+    def taxonomy_map(self):
+        tx = self.taxonomy()
+        dims, tags = {}, {}
+        for dim in tx.get('dimensions', []):
+            key = dim.get('key') or 'misc'
+            dims[key] = {'label': dim.get('label') or key, 'order': dim.get('order', 99),
+                         'names': [item[0] for item in dim.get('tags', [])]}
+            for item in dim.get('tags', []):
+                name, weight, hint = (list(item) + [None, None])[:3]
+                # The browsing hierarchy is independent of the automatic scoring rules.
+                parent = 'D' if key in ('guro', 'extreme') else category_code(hint) or 'A'
+                tags[name] = {'dimension': key, 'weight': weight or 1, 'hint': hint, 'parent': parent}
+        return tx, dims, tags
+
+    def tag_keywords(self):
+        try:
+            return json.loads((self.data / 'tag_keywords.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+
+    def auto_tags(self, prompt):
+        text = (prompt or '').lower()
+        # 先剔除否定式（「无露点」「no nudity」…），避免把暗示向误判成露出/违规。
+        for neg in ('无露点', '不露点', '无裸露', '不裸露', '没有露点', '无露胸', '不露胸',
+                    '无露臀', '不露臀', '不露下体', '无下体', '不露腿', '无血腥',
+                    'no nudity', 'non-nude', 'not nude', 'no nsfw', 'no explicit', 'no gore', 'no nipples', 'nipples not visible'):
+            text = text.replace(neg.lower(), '')
+        rules = self.tag_keywords()
+        _, _, tags = self.taxonomy_map()
+        found = []
+        for name, keywords in rules.items():
+            if name not in tags or not isinstance(keywords, list):
+                continue
+            for keyword in keywords:
+                if not keyword:
+                    continue
+                word = keyword.lower()
+                if word.isascii() and any(ch.isalnum() for ch in word):
+                    # 英文关键词按整词匹配，避免 sex 命中 sexy、abs 命中 abstract。
+                    if re.search(r'(?<![a-z0-9])' + re.escape(word) + r'(?![a-z0-9])', text):
+                        found.append(name)
+                        break
+                elif word in text:
+                    found.append(name)
+                    break
+        return self.order_tags(found)
+
+    def order_tags(self, names):
+        _, dims, tags = self.taxonomy_map()
+        unique = list(dict.fromkeys(names))
+        def sort_key(name):
+            info = tags.get(name)
+            if not info:
+                return (99, 0, name)
+            return (dims.get(info['dimension'], {}).get('order', 99), -(info['weight'] or 1), name)
+        return sorted(unique, key=sort_key)
+
+    def derive_class(self, names):
+        tx, _, tags = self.taxonomy_map()
+        priority = tx.get('class_priority') or ['X', 'C', 'B', 'A']
+        scores = {}
+        for name in names:
+            info = tags.get(name)
+            if not info or not info['hint']:
+                continue
+            scores[info['hint']] = scores.get(info['hint'], 0) + (info['weight'] or 1)
+        if not scores:
+            return 'A'
+        best = max(scores.values())
+        return category_code(next((key for key in priority if scores.get(key) == best), 'A'))
+
+    @staticmethod
+    def _row_tags(row):
+        try:
+            value = json.loads(row['tags'] or '[]')
+        except (ValueError, TypeError):
+            return []
+        return [str(item) for item in value] if isinstance(value, list) else []
+
+    @staticmethod
+    def _gallery_scope(tag):
+        clause = 'deleted=? AND id NOT IN (SELECT image_id FROM vault_images)'
+        params = [int(tag == 'trash')]
+        if tag == 'all':
+            clause += " AND tag IS NOT 'blocked'"
+        elif tag != 'trash':
+            clause += ' AND tag=?'
+            params.append(tag)
+        return clause, params
+
+    def taxonomy_counts(self, tag='all'):
+        tx, dims, tags = self.taxonomy_map()
+        scope, params = self._gallery_scope(tag)
+        with self.db() as db:
+            rows = db.execute('SELECT category, tags FROM images WHERE ' + scope, params).fetchall()
+        total = len(rows)
+        classes = {category_code(key): value for key, value in tx.get('classes', {}).items()}
+        class_counts = {key: 0 for key in classes}
+        tag_counts = {name: 0 for name in tags}
+        scoped_counts = {name: 0 for name in tags}
+        for row in rows:
+            names = self._row_tags(row)
+            category = category_code(row['category']) or self.derive_class(names)
+            class_counts[category] = class_counts.get(category, 0) + 1
+            for name in names:
+                if name in tag_counts:
+                    tag_counts[name] += 1
+                    if tags[name]['parent'] == category:
+                        scoped_counts[name] += 1
+        ratio = (tx.get('display') or {}).get('popular_ratio', 0.05)
+        popular = [name for name, count in sorted(tag_counts.items(), key=lambda item: (-item[1], item[0]))
+                   if total and count >= max(1, round(total * ratio))]
+        dimensions = [{'key': key, 'label': info['label'], 'order': info['order'],
+                       'tags': [{'name': name, 'count': tag_counts[name], 'category': tags[name]['parent'],
+                                 'category_count': scoped_counts[name]} for name in info['names']]}
+                      for key, info in sorted(dims.items(), key=lambda item: item[1]['order'])]
+        return {'classes': [{'key': key, 'label': value.get('label'), 'count': class_counts.get(key, 0)}
+                            for key, value in sorted(classes.items())],
+                'dimensions': dimensions, 'popular': popular, 'total': total,
+                'quality': (tx.get('quality') or {}).get('tags', [])}
+
+    def relabel_all(self):
+        counts = {}
+        with self.lock, self.db() as db:
+            rows = db.execute('SELECT id, config FROM images WHERE taxonomy_locked=0').fetchall()
+            for row in rows:
+                try:
+                    prompt = (json.loads(row['config'] or '{}') or {}).get('prompt', '')
+                except (ValueError, TypeError):
+                    prompt = ''
+                names = self.auto_tags(prompt)
+                category = self.derive_class(names)
+                db.execute('UPDATE images SET category=?, tags=? WHERE id=?',
+                           (category, json.dumps(names, ensure_ascii=False), row['id']))
+                counts[category] = counts.get(category, 0) + 1
+        return {'counts': counts, 'total': sum(counts.values())}
+
+    def set_taxonomy(self, identity, category=None, names=None):
+        tx, _, valid = self.taxonomy_map()
+        classes = {category_code(key) for key in tx.get('classes', {})}
+        with self.lock, self.db() as db:
+            row = db.execute('SELECT id, category, tags FROM images WHERE id=?', (identity,)).fetchone()
+            if not row:
+                raise KeyError(identity)
+            if names is None:
+                names = self._row_tags(row)
+            else:
+                names = self.order_tags([str(name) for name in names if str(name) in valid])
+            if category is None or category == '':
+                category = row['category'] or self.derive_class(names)
+            category = category_code(str(category).strip().upper())
+            if category not in classes:
+                raise ValueError('大类只能是 ' + '/'.join(sorted(classes)))
+            db.execute('UPDATE images SET category=?, tags=?, taxonomy_locked=1 WHERE id=?',
+                       (category, json.dumps(names, ensure_ascii=False), identity))
+        return {'id': identity, 'category': category, 'tags': names}
 
     @contextmanager
     def db(self):
@@ -182,7 +446,8 @@ class Store:
         with self.lock, self.db() as db:
             old = db.execute('SELECT * FROM images WHERE path=?', (str(path),)).fetchone()
             stat = path.stat()
-            if old and old['size'] == stat.st_size and old['created'] == stat.st_mtime and json.loads(old['config']).get('extractor_version') == 2:
+            if (old and old['size'] == stat.st_size and old['created'] == stat.st_mtime
+                    and json.loads(old['config']).get('extractor_version') == 2 and old['grade']):
                 return old['id']
             identity = old['id'] if old else uuid.uuid4().hex
             with Image.open(path) as im:
@@ -194,11 +459,20 @@ class Store:
                 thumb = ImageOps.exif_transpose(im).convert('RGB')
                 thumb.thumbnail((480, 480))
                 thumb.save(self.data / 'thumbs' / f'{identity}.webp', 'WEBP', quality=82)
-            db.execute('''INSERT INTO images(id,path,name,width,height,size,created,sha256,metadata,config) VALUES(?,?,?,?,?,?,?,?,?,?)
+            prompt = (config or {}).get('prompt', '') if isinstance(config, dict) else ''
+            grade, grade_reason = self.content_grade(prompt)
+            quality, quality_reason = self.quality_grade(width, height, stat.st_size)
+            names = self.auto_tags(prompt)
+            category = self.derive_class(names)
+            db.execute('''INSERT INTO images(id,path,name,width,height,size,created,sha256,metadata,config,grade,grade_reason,quality,quality_reason,category,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(id) DO UPDATE SET name=excluded.name,width=excluded.width,height=excluded.height,
-                       size=excluded.size,created=excluded.created,sha256=excluded.sha256,metadata=excluded.metadata,config=excluded.config''',
+                       size=excluded.size,created=excluded.created,sha256=excluded.sha256,metadata=excluded.metadata,config=excluded.config,
+                       grade=excluded.grade,grade_reason=excluded.grade_reason,quality=excluded.quality,quality_reason=excluded.quality_reason,
+                       category=CASE WHEN images.taxonomy_locked=1 THEN images.category ELSE excluded.category END,
+                       tags=CASE WHEN images.taxonomy_locked=1 THEN images.tags ELSE excluded.tags END''',
                        (identity, str(path), path.name, width, height, stat.st_size, stat.st_mtime,
-                        sha256(path), json.dumps(info, ensure_ascii=False), json.dumps(config, ensure_ascii=False)))
+                        sha256(path), json.dumps(info, ensure_ascii=False), json.dumps(config, ensure_ascii=False),
+                        grade, grade_reason, quality, quality_reason, category, json.dumps(names, ensure_ascii=False)))
             return identity
 
     def _bit_depth(self, path):
@@ -211,15 +485,24 @@ class Store:
         except (OSError, ValueError):
             return None
 
-    def images(self, tag='all', query=''):
-        sql = '''SELECT id, path, name, width, height, size, created, sha256, config, tag, deleted
-                 FROM images WHERE deleted=? AND id NOT IN (SELECT image_id FROM vault_images)'''
-        params = [int(tag == 'trash')]
-        if tag == 'all':
-            sql += " AND tag IS NOT 'blocked'"
-        elif tag != 'trash':
-            sql += ' AND tag=?'
-            params.append(tag)
+    def images(self, tag='all', query='', grade='', category='', tags=''):
+        scope, params = self._gallery_scope(tag)
+        sql = '''SELECT id, path, name, width, height, size, created, sha256, config, tag, deleted,
+                        grade, grade_reason, quality, quality_reason, category, tags
+                 FROM images WHERE ''' + scope
+        if grade and grade != 'all':
+            if grade == 'F':
+                sql += " AND quality='F'"
+            else:
+                sql += ' AND grade=?'
+                params.append(grade)
+        selected_class = category_code(str(category).upper()) if category and category != 'all' else None
+        if selected_class:
+            # Empty legacy categories are derived below. D also accepts old X records.
+            sql += " AND (category IN (?,?) OR COALESCE(category,'')='')"
+            params.extend([selected_class, 'X' if selected_class == 'D' else selected_class])
+        wanted = [item.strip() for item in (tags.split(',') if isinstance(tags, str) else (tags or []))]
+        wanted = [item for item in wanted if item]
         with self.db() as db:
             rows = db.execute(sql + ' ORDER BY created DESC', params).fetchall()
         search = query.casefold()
@@ -227,6 +510,13 @@ class Store:
         for row in rows:
             row = dict(row)
             if search and search not in (row['name'] + row['config']).casefold():
+                continue
+            names = self._row_tags(row)
+            if wanted and not all(item in names for item in wanted):
+                continue
+            row['tags'] = names
+            row['category'] = category_code(row['category']) or self.derive_class(names)
+            if selected_class and row['category'] != selected_class:
                 continue
             row['config'] = json.loads(row['config'])
             row['bit_depth'] = self._bit_depth(row.pop('path'))
@@ -252,6 +542,7 @@ class Store:
         item.pop('private_id')
         item['config'] = json.loads(item['config'])
         item['metadata'] = json.loads(item['metadata'])
+        item['category'] = category_code(item['category']) or self.derive_class(self._row_tags(item))
         item['bit_depth'] = self._bit_depth(item['path'])
         return item
 
@@ -283,6 +574,57 @@ class Store:
                 os.replace(original, archived)
             with self.db() as db:
                 db.execute('UPDATE images SET deleted=? WHERE id=?', (int(not restore), identity))
+
+    def purge(self, identity):
+        """Permanently delete one image that already sits in the recycle bin."""
+        with self.lock:
+            item = self.image(identity)
+            if not item['deleted']:
+                raise ValueError('请先把图片移入回收站，再彻底删除')
+            original = Path(item['path'])
+            targets = [self.data / 'trash' / f'{identity}{original.suffix}',
+                       self.data / 'thumbs' / f'{identity}.webp',
+                       self.data / 'previews' / f'{identity}.png']
+            # The PNG sidecar stays next to the original path; camera copies may live
+            # outside this project, so the root guard stays in charge.
+            try:
+                targets.append(self.within(original.with_suffix('.json')))
+            except ValueError:
+                pass
+            freed = 0
+            for path in targets:
+                try:
+                    if path.is_file():
+                        freed += path.stat().st_size
+                        path.unlink()
+                except OSError:
+                    pass
+            with self.db() as db:
+                db.execute('DELETE FROM images WHERE id=?', (identity,))
+            return {'id': identity, 'freed_bytes': freed}
+
+    def purge_trash(self):
+        """Empty the recycle bin: deleted rows plus any orphaned files left behind."""
+        with self.lock:
+            with self.db() as db:
+                rows = [dict(r) for r in db.execute('SELECT id FROM images WHERE deleted=1')]
+            purged, failed = [], []
+            for row in rows:
+                try:
+                    purged.append(self.purge(row['id']))
+                except (KeyError, ValueError, OSError) as error:
+                    failed.append({'id': row['id'], 'error': str(error)})
+            known = {row['id'] for row in rows}
+            orphans = 0
+            for path in (self.data / 'trash').glob('*'):
+                if not path.is_file() or path.stem in known:
+                    continue
+                try:
+                    path.unlink()
+                    orphans += 1
+                except OSError:
+                    pass
+            return {'purged': len(purged), 'orphans': orphans, 'failed': failed}
 
     def save_output(self, raw, config):
         directory = self.within(self.root / self.settings()['output_directory'])

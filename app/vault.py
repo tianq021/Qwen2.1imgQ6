@@ -290,6 +290,62 @@ class Vault:
             self._compact()
             return {'id': identity, 'original_retained': False, 'archived': True}
 
+    def delete(self, identity):
+        """Permanently remove one encrypted file and every record that pointed at it.
+
+        The ciphertext is unlinked first, so a denied unlink leaves the vault and its
+        index untouched. This is the only deliberate, irreversible operation here:
+        migration and cleanup never call it.
+        """
+        with self.store.lock:
+            if len(identity) != 32 or any(c not in '0123456789abcdef' for c in identity):
+                raise KeyError('私密文件不存在')
+            path = self.directory / f'{identity}.qvault'
+            if not path.is_file():
+                raise KeyError('私密文件不存在')
+            with self.store.db() as db:
+                image_ids = {row[0] for row in db.execute(
+                    'SELECT image_id FROM vault_images WHERE vault_id=?', (identity,))}
+            # The authenticated payload knows every record bundled into this file; the
+            # index alone may be older than the last cache cleanup.
+            password = self.key.get()
+            if password:
+                try:
+                    payload = self.store.decrypt(identity, password)
+                    record = payload.get('record') or {}
+                    if record.get('id'):
+                        image_ids.add(record['id'])
+                    image_ids.update(payload.get('image_ids') or [])
+                except (InvalidTag, ValueError, KeyError):
+                    pass
+            size = path.stat().st_size
+            path.unlink()
+            with self.store.db() as db:
+                for image_id in image_ids:
+                    db.execute('DELETE FROM vault_images WHERE image_id=?', (image_id,))
+                db.execute('DELETE FROM vault_secure WHERE vault_id=?', (identity,))
+                db.execute('DELETE FROM vault_unreadable WHERE vault_id=?', (identity,))
+            for image_id in image_ids:
+                for cache in (self.store.data / 'thumbs' / f'{image_id}.webp',
+                              self.store.data / 'previews' / f'{image_id}.png'):
+                    try:
+                        cache.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            return {'id': identity, 'deleted_images': len(image_ids), 'bytes': size}
+
+    def delete_many(self, identities):
+        """Delete several encrypted files; one failure never stops the rest."""
+        deleted, failed = [], []
+        for identity in dict.fromkeys(identities):
+            try:
+                deleted.append(self.delete(identity))
+            except KeyError as error:
+                failed.append({'id': identity, 'error': error.args[0] if error.args else '私密文件不存在'})
+            except (OSError, ValueError) as error:
+                failed.append({'id': identity, 'error': str(error)})
+        return {'deleted': deleted, 'failed': failed}
+
     def migrate(self, password, legacy_password=None, keep_unreadable=False):
         """Re-key every legacy file to one password and delete the plaintext sources.
 

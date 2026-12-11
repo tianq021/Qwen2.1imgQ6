@@ -94,6 +94,40 @@ class StudioTests(unittest.TestCase):
         self.assertTrue((self.root/'图片/sample.png').exists())
         self.assertEqual(self.client.get('/api/images?tag=favorite').json()[0]['sha256'],item['sha256'])
 
+    def test_gallery_subtags_use_their_parent_and_preserve_manual_classification(self):
+        taxonomy = {
+            'classes': {key: {'label': key} for key in ('A', 'B', 'C', 'X')},
+            'dimensions': [
+                {'key': 'style', 'tags': [['style', 0, None], ['theme', 2, 'C']]},
+                {'key': 'guro', 'tags': [['fantasy', 3, 'C']]},
+                {'key': 'extreme', 'tags': [['extreme', 3, 'X']]},
+            ],
+        }
+        (self.root/'data/taxonomy.json').write_text(json.dumps(taxonomy), encoding='utf-8')
+        identity = self.scan()['id']
+        store = self.app.state.store
+        # Simulate an older, manually classified image with tags from multiple classes.
+        with store.db() as db:
+            db.execute("UPDATE images SET category='X',tags=?,taxonomy_locked=1 WHERE id=?",
+                       (json.dumps(['style', 'fantasy', 'theme']), identity))
+        data = self.client.get('/api/gallery/taxonomy').json()
+        self.assertEqual([c['key'] for c in data['classes']], list('ABCD'))
+        tags = {t['name']: (t['category'], t['category_count'])
+                for dim in data['dimensions'] for t in dim['tags']}
+        self.assertEqual(tags, {'style': ('A', 0), 'theme': ('C', 0),
+                                'fantasy': ('D', 1), 'extreme': ('D', 0)})
+        for category in ('D', 'X'):
+            rows = self.client.get('/api/images', params={'category': category, 'tags': 'fantasy'}).json()
+            self.assertEqual([(r['id'], r['category']) for r in rows], [(identity, 'D')])
+        self.assertEqual(self.client.get('/api/gallery/taxonomy?tag=favorite').json()['total'], 0)
+        result = self.client.put(f'/api/images/{identity}/taxonomy', json={'category': 'C'}, headers=self.headers)
+        self.assertEqual(result.status_code, 200)
+        # Force a re-scan of the master and verify its manual class and original tags survive.
+        with store.db() as db:
+            db.execute("UPDATE images SET size=-1 WHERE id=?", (identity,))
+        row = self.scan()
+        self.assertEqual((row['category'], row['tags']), ('C', ['style', 'fantasy', 'theme']))
+
     def test_gallery_like_tag_toggle_filter_and_persistence(self):
         identity = self.scan()['id']
         for tag in ('like', 'dislike', 'favorite', 'none'):
@@ -183,7 +217,7 @@ class StudioTests(unittest.TestCase):
         bad=settings|{'extra_args':'--vae-tiling\noops'}
         self.assertEqual(self.client.put('/api/settings',json=bad,headers=self.headers).status_code,422)
         flags='--vae-tiling\n--model-args qwen_image_2_1_prefix_cache_type=q8_0'
-        good=settings|{'extra_args':flags}
+        good=settings|{'extra_args':flags, 'offload_to_cpu':True}
         self.assertEqual(self.client.put('/api/settings',json=good,headers=self.headers).status_code,200)
         self.assertEqual(self.client.get('/api/settings').json()['extra_args'],flags)
         self.assertEqual(extra_tokens('--a 1\n\n# comment\n--b'),['--a','1','--b'])
@@ -197,6 +231,7 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(applied.status_code,200,applied.text)
         self.assertEqual(applied.json()['max_vram'],settings['max_vram'])
         self.assertEqual(applied.json()['extra_args'],flags)
+        self.assertTrue(applied.json()['offload_to_cpu'])
         self.assertEqual(applied.json()['port'],settings['port'])
         self.assertEqual(self.client.delete('/api/profiles/'+created.json()['id'],headers=self.headers).json(),{'deleted':True})
         self.assertEqual(self.client.get('/api/profiles').json(),[])
@@ -501,9 +536,50 @@ class StudioTests(unittest.TestCase):
         public=self.client.get('/api/jobs').json()[0]
         self.assertIsNone(public['time_estimate'])
 
+    def test_quick_load_uses_saved_weight_policy_without_overwriting_it(self):
+        settings = self.client.get('/api/settings').json()
+        settings.update(eager_load=False, extra_args='--params-backend diffusion=cuda0')
+        self.client.put('/api/settings', json=settings, headers=self.headers).raise_for_status()
+        with patch.object(self.app.state.engine, 'preload', return_value={'state':'loading'}) as preload:
+            self.client.post('/api/models/load', headers=self.headers).raise_for_status()
+            preload.assert_called_once_with(settings)
+        self.assertEqual(self.client.get('/api/settings').json(), settings)
+
+    def test_diffusion_override_is_local_to_the_submitted_job(self):
+        engine = self.app.state.engine
+        settings = self.client.get('/api/settings').json()
+        variant = Path(settings['diffusion_model']).with_name('fixture-Q4_K.gguf')
+        variant.write_bytes(b'fixture')
+        with patch.object(engine.pending, 'put'):
+            body = {'content_confirmed': True}
+            first = self.client.post('/api/jobs', headers=self.headers,
+                                     json=body | {'diffusion_filename': variant.name})
+            first.raise_for_status()
+            second = self.client.post('/api/jobs', headers=self.headers, json=body)
+            second.raise_for_status()
+            self.assertEqual(Path(engine.jobs[first.json()['id']]['_settings']['diffusion_model']), variant)
+            self.assertEqual(engine.jobs[second.json()['id']]['_settings'], settings)
+            for bad, status in (('../escaped.gguf', 422), ('C:\\temp\\escaped.gguf', 422), ('missing.gguf', 400)):
+                r = self.client.post('/api/jobs', headers=self.headers, json=body | {'diffusion_filename': bad})
+                self.assertEqual(r.status_code, status, r.text)
+        self.assertEqual(self.client.get('/api/settings').json(), settings)
+
+    def test_save_settings_unloads_only_for_a_changed_model_context(self):
+        engine = self.app.state.engine
+        settings = self.client.get('/api/settings').json()
+        engine.loaded_settings = settings.copy()
+        engine.state = 'ready'
+        with patch.object(engine, 'unload') as unload:
+            settings['output_directory'] = 'outputs/alternate'
+            self.client.put('/api/settings', json=settings, headers=self.headers).raise_for_status()
+            unload.assert_not_called()
+            settings['offload_to_cpu'] = not settings['offload_to_cpu']
+            self.client.put('/api/settings', json=settings, headers=self.headers).raise_for_status()
+            unload.assert_called_once()
+
     def test_preload_command_and_unload_release_owned_process(self):
         engine=self.app.state.engine
-        settings=self.app.state.store.settings()|{'eager_load':True}
+        settings=self.app.state.store.settings()|{'eager_load':True, 'offload_to_cpu':True}
         process=Mock(pid=99999999)
         process.poll.return_value=None
         with patch('app.engine.ROOT',self.root), patch('app.engine.subprocess.Popen',return_value=process) as launch, patch.object(engine,'request',return_value={'state':'ready'}):

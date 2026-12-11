@@ -212,8 +212,10 @@ def fingerprint(settings):
             value[key] = [str(path.resolve()), stat.st_size, stat.st_mtime_ns]
         except OSError:
             value[key] = None
-    for key in ('max_vram', 'text_encoder_cpu', 'vae_cpu', 'extra_args'):
+    for key in ('max_vram', 'text_encoder_cpu', 'vae_cpu', 'offload_to_cpu', 'extra_args'):
         value[key] = settings.get(key)
+    if settings.get('resident_weights'):
+        value['resident_weights'] = True
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -513,6 +515,7 @@ class ImageTools(ImageToolModels):
     def _run_outpaint(self, job, original, canvas):
         settings, params = job['_settings'], job['params']
         self.engine._load(settings, cancelled=lambda: self.cancelled(job))
+        self.engine.prepare_resident_weights(settings, lambda: self.cancelled(job))
         board = Image.new('RGB', (canvas['width'], canvas['height']), '#808080')
         board.paste(original, (canvas['offset_x'], canvas['offset_y']))
         stream = io.BytesIO()

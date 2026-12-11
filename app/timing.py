@@ -11,15 +11,18 @@ from statistics import median
 
 def timing_signature(config, settings, warm, hash_cache):
     # Exact prompt/input matching avoids treating long CPU encoding like an empty prompt.
-    request = {k: v for k, v in config.items() if k not in ('seed', 'content_confirmed', 'output_bit_depth')}
+    request = {k: v for k, v in config.items()
+               if k not in ('seed', 'content_confirmed', 'output_bit_depth', 'diffusion_filename')}
     if config.get('output_bit_depth') == 16:
         # 16-bit encoding/saving costs more, so it gets its own timing bucket.
         # 8-bit jobs omit the key to keep history recorded before the field existed.
         request['output_bit_depth'] = 16
     runtime = {k: settings.get(k) for k in (
         'diffusion_model', 'text_encoder', 'vae', 'vision', 'max_vram',
-        'text_encoder_cpu', 'vae_cpu', 'keep_loaded', 'eager_load', 'extra_args')}
+        'text_encoder_cpu', 'vae_cpu', 'offload_to_cpu', 'keep_loaded', 'eager_load', 'extra_args')}
     files = {}
+    if settings.get('resident_weights'):
+        runtime['resident_weights'] = True
     hashes_cached = True
     for key in ('diffusion_model', 'text_encoder', 'vae', 'vision'):
         if not settings.get(key):

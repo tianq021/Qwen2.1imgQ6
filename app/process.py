@@ -14,6 +14,14 @@ import os
 from pathlib import Path
 import time
 
+
+def engine_executable(root, settings):
+    runtime = Path(root) / 'runtime/stable-diffusion.cpp'
+    if settings.get('resident_weights'):
+        runtime = runtime / 'resident'
+    return runtime / 'sd-server.exe'
+
+
 if os.name == 'nt':
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     psapi = ctypes.WinDLL('psapi', use_last_error=True)

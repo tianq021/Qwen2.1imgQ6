@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import importlib.metadata
 import json
+import os
 import platform
 from pathlib import Path
 import queue
@@ -18,18 +19,20 @@ import pynvml
 
 from .storage import ROOT, sha256
 from .png16 import read_header
-from .process import (EngineRegistry, pid_alive, process_path, spawn_flags, terminate_pid)
+from .process import (EngineRegistry, engine_executable, pid_alive, process_path, spawn_flags, terminate_pid)
 from .resources import resource_snapshot
 from .power import power_snapshot
 from .timing import JobTiming, historical_seconds, timing_signature
 
 
 CONTEXT_KEYS = ('diffusion_model', 'text_encoder', 'vae', 'vision', 'max_vram',
-                'text_encoder_cpu', 'vae_cpu', 'extra_args')
+                'text_encoder_cpu', 'vae_cpu', 'offload_to_cpu', 'extra_args')
 
 
 def same_context(settings, loaded):
-    return loaded is not None and all(settings.get(key) == loaded.get(key) for key in CONTEXT_KEYS)
+    return (loaded is not None
+            and bool(settings.get('resident_weights')) == bool(loaded.get('resident_weights'))
+            and all(settings.get(key) == loaded.get(key) for key in CONTEXT_KEYS))
 
 
 def device_for(key, settings):
@@ -53,6 +56,13 @@ def extra_tokens(raw):
 
 def model_status(settings, loaded=None, component_info=None, individual_supported=False):
     result, blockers = [], []
+    active = loaded or settings
+    flags = extra_tokens(active.get('extra_args'))
+    placement = 'engine'
+    if '--params-backend' in flags:
+        placement = 'custom'
+    elif active.get('offload_to_cpu') or '--offload-to-cpu' in flags:
+        placement = 'CPU'
     for key, label in [('diffusion_model', '扩散模型'), ('text_encoder', '文本编码器'), ('vae', 'VAE'), ('vision', '视觉编码器')]:
         value = settings.get(key, '')
         path = Path(value) if value else None
@@ -72,11 +82,18 @@ def model_status(settings, loaded=None, component_info=None, individual_supporte
         weights_loaded = resident if residency is None else bool(residency.get('loaded_tensors'))
         result.append({'key': key, 'label': label, 'path': value, 'name': path.name if path else '未配置',
                        'size': path.stat().st_size if exists else 0, 'state': state, 'detail': detail,
-                       'optional': key == 'vision', 'device': device_for(key, loaded if resident else settings),
+                       'optional': key == 'vision', 'device': device_for(key, active),
+                       'active_name': Path(loaded[key]).name if loaded and loaded.get(key) else None,
                        'loaded': weights_loaded, 'residency': residency,
-                       'weight_placement': 'custom' if '--params-backend' in extra_tokens(settings.get('extra_args')) else 'CPU',
-                       'eager_load': bool((loaded if resident else settings).get('eager_load') or '--eager-load' in extra_tokens((loaded if resident else settings).get('extra_args')))})
-    if not (ROOT / 'runtime/stable-diffusion.cpp/sd-server.exe').is_file():
+                       'weight_placement': ('resident_gpu' if key == 'diffusion_model' else 'resident_ram')
+                                           if active.get('resident_weights') else placement,
+                       'eager_load': bool(active.get('resident_weights') or active.get('eager_load') or '--eager-load' in flags)})
+    exe = engine_executable(ROOT, settings)
+    if settings.get('resident_weights') and not (exe.parent / 'stable-diffusion.dll').is_file():
+        blockers.append('缺少常驻权重版推理库')
+    if settings.get('resident_weights') and set(extra_tokens(settings.get('extra_args'))) & {'--params-backend', '--mmap', '--offload-to-cpu'}:
+        blockers.append('常驻模式已指定权重位置，请移除冲突的自定义权重或 mmap 参数')
+    if not exe.is_file():
         blockers.append('推理运行库不存在')
     return {'components': result, 'blockers': blockers, 'files_ready': not blockers,
             'individual_preload_supported': individual_supported}
@@ -209,7 +226,7 @@ class Engine:
         if not record:
             return
         pid, port = int(record['pid']), int(record['port'])
-        exe = ROOT / 'runtime/stable-diffusion.cpp/sd-server.exe'
+        exe = engine_executable(ROOT, record.get('settings') or {})
         actual = process_path(pid)
         if not pid_alive(pid):
             self.registry.clear()
@@ -495,6 +512,8 @@ class Engine:
                 return
             try:
                 self._load(settings, cancelled=cancelled.is_set)
+                if settings.get('resident_weights') and not cancelled.is_set():
+                    self.model_hashes(settings, cancelled=cancelled.is_set)
             except Exception as exc:
                 self._stop_process()
                 self.state, self.error = ('idle', None) if cancelled.is_set() else ('error', str(exc))
@@ -513,18 +532,27 @@ class Engine:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         self.url = f'http://127.0.0.1:{port}'
-        exe = ROOT / 'runtime/stable-diffusion.cpp/sd-server.exe'
+        exe = engine_executable(ROOT, settings)
+        resident = bool(settings.get('resident_weights'))
         command = [str(exe), '--listen-ip', '127.0.0.1', '--listen-port', str(port),
                    '--diffusion-model', settings['diffusion_model'], '--llm', settings['text_encoder'],
-                   '--vae', settings['vae'], '--offload-to-cpu', '--diffusion-fa', '--vae-tiling',
+                   '--vae', settings['vae'], '--diffusion-fa', '--vae-tiling',
                    '--max-vram', str(settings['max_vram']), '--rng', 'cpu',
+                   *(['--offload-to-cpu'] if settings.get('offload_to_cpu') and not resident else []),
                    '--backend', f'diffusion=CUDA0,vae={device_for("vae", settings)},te={device_for("text_encoder", settings)}']
-        if settings.get('eager_load') if eager_override is None else eager_override:
+        eager = (resident or settings.get('eager_load')) if eager_override is None else eager_override
+        if eager:
             command += ['--eager-load']
         tokens = extra_tokens(settings.get('extra_args'))
         command += [t for t in tokens if t != '--eager-load' or eager_override is not False]
         if settings.get('vision'):
             command += ['--llm_vision', settings['vision']]
+        runtime = ROOT / 'runtime/stable-diffusion.cpp'
+        env = os.environ.copy()
+        if resident:
+            command += ['--params-backend', 'cpu,diffusion=cuda0']
+            env['SD_RESIDENT_WEIGHTS_ONLY'] = '1'
+            env['PATH'] = str(runtime) + os.pathsep + env.get('PATH', '')
         log_path = ROOT / 'logs/engine.log'
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.process_lock:
@@ -534,11 +562,11 @@ class Engine:
             breakaway = getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0x01000000)
             with log_path.open('w', encoding='utf-8') as log:
                 try:
-                    self.process = subprocess.Popen(command, cwd=exe.parent, stdout=log, stderr=subprocess.STDOUT,
+                    self.process = subprocess.Popen(command, cwd=runtime, env=env, stdout=log, stderr=subprocess.STDOUT,
                                                     creationflags=flags | breakaway)
                 except OSError:
                     # The surrounding job object may forbid breakaway; stay detached anyway.
-                    self.process = subprocess.Popen(command, cwd=exe.parent, stdout=log, stderr=subprocess.STDOUT,
+                    self.process = subprocess.Popen(command, cwd=runtime, env=env, stdout=log, stderr=subprocess.STDOUT,
                                                     creationflags=flags)
             self.pid = self.process.pid
             self.adopted = False
@@ -585,7 +613,9 @@ class Engine:
             # Adopted engine: there is no Popen object, so end it by PID.
             if pid_alive(self.pid):
                 actual = process_path(self.pid)
-                if not actual or Path(actual).resolve() != (ROOT / 'runtime/stable-diffusion.cpp/sd-server.exe').resolve():
+                record = self.registry.read() or {}
+                expected = engine_executable(ROOT, record.get('settings') or self.loaded_settings or {})
+                if not actual or Path(actual).resolve() != expected.resolve():
                     raise RuntimeError('无法验证推理进程身份，未终止该进程')
                 if not terminate_pid(self.pid, timeout=10):
                     raise RuntimeError('推理进程尚未退出，保留占用状态')
@@ -629,6 +659,15 @@ class Engine:
     def submit(self, config):
         self._check_power()
         settings = self.store.settings()
+        if filename := config.get('diffusion_filename'):
+            configured = Path(settings['diffusion_model'])
+            selected = configured.with_name(filename)
+            if selected.resolve().parent != configured.parent.resolve():
+                raise ValueError('所选扩散模型必须位于当前模型目录')
+            if not selected.is_file():
+                raise ValueError('找不到所选扩散模型文件')
+            if selected != configured:
+                settings['diffusion_model'] = selected.as_posix()
         blockers = model_status(settings)['blockers']
         if blockers:
             raise ValueError('；'.join(blockers))
@@ -743,7 +782,27 @@ class Engine:
             job['native_pending'] = False
         job['stage'] = '已取消'
 
-    def model_hashes(self, settings):
+    def prepare_resident_weights(self, settings, cancelled):
+        if not settings.get('resident_weights'):
+            return
+        info = self.request('GET', '/sdcpp/v1/models/components', timeout=5)['components']
+        for key in ('diffusion_model', 'text_encoder', 'vae', 'vision'):
+            if not settings.get(key):
+                continue
+            if cancelled():
+                raise InterruptedError('已取消权重准备')
+            component = info[key]
+            if component['loaded_tensors'] < component['tensors']:
+                info = self.request('POST', f'/sdcpp/v1/models/components/{key}/load', timeout=1800)['components']
+                component = info[key]
+            backing = 'device_buffer_bytes' if key == 'diffusion_model' else 'host_buffer_bytes'
+            if (not component['tensors'] or component['loaded_tensors'] != component['tensors']
+                    or not component[backing]):
+                raise RuntimeError(f'{key} 权重未全部驻留到指定设备，已停止任务')
+        self.component_info = info
+        self.component_checked_at = time.monotonic()
+
+    def model_hashes(self, settings, cancelled=None):
         result = {}
         for key in ('diffusion_model', 'text_encoder', 'vae', 'vision'):
             if not settings.get(key):
@@ -752,7 +811,8 @@ class Engine:
             stat = path.stat()
             signature = (str(path), stat.st_size, stat.st_mtime_ns)
             if signature not in self.hash_cache:
-                self.hash_cache[signature] = sha256(path, cancelled=lambda: self.stopping.is_set() or self.power_blocked or self.jobs.get(self.active, {}).get('_cancel', False))
+                self.hash_cache[signature] = sha256(path, cancelled=lambda: self.stopping.is_set() or self.power_blocked
+                    or self.jobs.get(self.active, {}).get('_cancel', False) or (cancelled and cancelled()))
             result[key] = {'path': str(path), 'sha256': self.hash_cache[signature], 'bytes': stat.st_size}
         return result
 
@@ -791,12 +851,12 @@ class Engine:
                         job.update(status='running', started=time.time(), stage='准备图像处理')
                         self.store.save_job(job)
                         self.image_tools.run(job)
-                        if job['task_type'] == 'outpaint' and not job['_settings']['keep_loaded']:
+                        if job['task_type'] == 'outpaint' and not (job['_settings']['keep_loaded'] or job['_settings'].get('resident_weights')):
                             self._stop_process()
                             self.state = 'idle'
                     continue
                 settings, config = job['_settings'], job['config']
-                warm = bool(self.state == 'ready' and self.loaded_settings == settings)
+                warm = self.state == 'ready' and same_context(settings, self.loaded_settings)
                 signature = timing_signature(config, settings, warm, self.hash_cache)
                 history, count = historical_seconds(self.store.jobs(), signature)
                 with self.lock:
@@ -806,6 +866,7 @@ class Engine:
                                timing_signature=signature, _timing=JobTiming(time.monotonic(), history, count))
                 with self.operation_lock:
                     self._load(settings, cancelled=lambda: job['_cancel'])
+                    self.prepare_resident_weights(settings, lambda: job['_cancel'] or self.stopping.is_set())
                     output_bit_depth = 8 if config.get('output_bit_depth') is None else int(config['output_bit_depth'])
                     if output_bit_depth == 16 and not self.supports_png16():
                         raise RuntimeError('当前推理引擎未声明 16 位输出能力（output_bit_depths 不含 16），已拒绝生成；未降级为 8 bit。')
@@ -903,7 +964,7 @@ class Engine:
                         job['completed_images'] = index + 1
                     else:
                         job.update(status='completed', stage='生成完成', progress=1)
-                    if not settings['keep_loaded']:
+                    if not (settings['keep_loaded'] or settings.get('resident_weights')):
                         self._stop_process()
                         self.state = 'idle'
             except Exception as exc:

@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import json
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -23,7 +24,11 @@ class TestServer:
         (root/'图片').mkdir()
         for index,color in enumerate(('teal','slateblue')):
             Image.new('RGB',(512,512),color).save(root/'图片'/f'sample{index}.png')
-        Store(root).scan()
+        store = Store(root)
+        taxonomy = {'classes': {c: {'label': c} for c in 'ABCD'},
+                    'dimensions': [{'key': 'test', 'label': '主题', 'tags': [['试用标签', 1, 'B']]}]}
+        (store.data / 'taxonomy.json').write_text(json.dumps(taxonomy), encoding='utf-8')
+        store.scan()
         self.sock=socket.socket();self.sock.bind(('127.0.0.1',0));self.sock.listen()
         self.server_address=self.sock.getsockname()
         self.server=uvicorn.Server(uvicorn.Config(create_app(root),log_level='error'))
