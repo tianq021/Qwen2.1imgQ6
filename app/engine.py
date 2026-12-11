@@ -44,8 +44,10 @@ def device_for(key, settings):
 
 
 MIB = 1024 * 1024
-# 与引擎 auto-fit 一致的运行时工作区预留：扩散 2048MiB、VAE 1024MiB
-GPU_RESERVE = {'diffusion_model': 2048 * MIB, 'vae': 1024 * MIB}
+# 显存工作区预留（实测值，不是论文值）：8GB 卡上扩散权重 4003MiB 若按 2048MiB 预留，
+# 采样时会因工作区/驱动开销被挤出显存甚至换出到磁盘（20 步变成 21.7s/步、还读盘）。
+# 这里按 3584MiB 预留：放得下才驻留显存，放不下就整块放内存（分块流式送上显存，不碰磁盘）。
+GPU_RESERVE = {'diffusion_model': 3584 * MIB, 'vae': 1024 * MIB}
 
 
 def gpu_free_bytes():
@@ -62,10 +64,11 @@ def gpu_free_bytes():
 
 
 def params_backend_plan(settings):
-    """显存/内存动态布局：显存放得下就放显存，放不下放内存，**从不使用磁盘**。
+    """权重放置：**内存优先**，显存只留给计算工作区，磁盘永不使用。
 
-    顺序与引擎 auto-fit 一致（扩散 > 文本编码器 > VAE），并预留采样工作区；
-    返回 --params-backend 的取值，None 表示用户自定义了权重位置或模式未启用。
+    规则（不做混放）：整套可放显存的权重能连工作区一起塞进显存时，才整组进显存；
+    否则整组放内存，由引擎按块流式送上显存计算。既不是「扩散进显存、VAE 进显存、
+    剩下的溢出到磁盘」那种混放——混放正是 8GB 卡采样被挤爆、权重退回磁盘的根源。
     """
     if not settings.get('resident_weights'):
         return None
@@ -74,26 +77,24 @@ def params_backend_plan(settings):
     free = gpu_free_bytes()
     if free is None:
         free = 0
-    used, max_reserve, placements = 0, 0, []
+    candidates, ram_only = [], []
     for key, module in (('diffusion_model', 'diffusion'), ('text_encoder', 'te'), ('vae', 'vae')):
         if not settings.get(key):
             continue
-        cpu_target = (key == 'text_encoder' and settings.get('text_encoder_cpu')) or (key == 'vae' and settings.get('vae_cpu'))
-        if cpu_target:
-            placements.append((module, 'cpu'))
-            continue
+        cpu_target = ((key == 'text_encoder' and settings.get('text_encoder_cpu'))
+                      or (key == 'vae' and settings.get('vae_cpu')))
+        (ram_only if cpu_target else candidates).append((key, module))
+    total = 0
+    for key, _module in candidates:
         try:
-            size = Path(settings[key]).stat().st_size
+            total += Path(settings[key]).stat().st_size
         except OSError:
-            placements.append((module, 'cpu'))
-            continue
-        reserve = GPU_RESERVE.get(key, 0)
-        if used + size + max(max_reserve, reserve) <= free:
-            placements.append((module, 'CUDA0'))
-            used += size
-            max_reserve = max(max_reserve, reserve)
-        else:
-            placements.append((module, 'cpu'))
+            total = None
+            break
+    workspace = GPU_RESERVE['diffusion_model']
+    all_in_gpu = total is not None and total + workspace <= free
+    placements = [(module, 'CUDA0' if all_in_gpu else 'cpu') for _key, module in candidates]
+    placements.extend((module, 'cpu') for _key, module in ram_only)
     return ','.join(f'{module}={device}' for module, device in placements)
 
 
@@ -862,8 +863,16 @@ class Engine:
                 raise InterruptedError('已取消权重准备')
             component = info[key]
             if component['loaded_tensors'] < component['tensors']:
+                started = time.monotonic()
                 info = self.request('POST', f'/sdcpp/v1/models/components/{key}/load', timeout=1800)['components']
                 component = info[key]
+                try:
+                    with (ROOT / 'logs/prepare.log').open('a', encoding='utf-8') as handle:
+                        handle.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} reload {key} '
+                                     f'{component["loaded_tensors"]}/{component["tensors"]} '
+                                     f'{time.monotonic() - started:.1f}s\n')
+                except OSError:
+                    pass
             # 权重最终放显存还是内存由引擎的 auto-fit 决定，两者都算「加载完成」；
             # 这里只负责确认所有张量都已真实载入，然后再提交生成任务。
             if (not component['tensors'] or component['loaded_tensors'] != component['tensors']
@@ -959,7 +968,11 @@ class Engine:
                                timing_signature=signature, _timing=JobTiming(time.monotonic(), history, count))
                 with self.operation_lock:
                     self._load(settings, cancelled=lambda: job['_cancel'])
-                    self.prepare_resident_weights(settings, lambda: job['_cancel'] or self.stopping.is_set())
+                    # 只在这次真正新建了引擎上下文时做“权重驻留校验”；复用已加载的引擎时
+                    # 不再强制重装权重。否则每个任务都会把采样期间被挤出显存的张量
+                    # 从磁盘整段重读（实测：每个任务约 139 个张量 / 2GB / 42 秒）。
+                    if not warm:
+                        self.prepare_resident_weights(settings, lambda: job['_cancel'] or self.stopping.is_set())
                     output_bit_depth = 8 if config.get('output_bit_depth') is None else int(config['output_bit_depth'])
                     if output_bit_depth == 16 and not self.supports_png16():
                         raise RuntimeError('当前推理引擎未声明 16 位输出能力（output_bit_depths 不含 16），已拒绝生成；未降级为 8 bit。')
