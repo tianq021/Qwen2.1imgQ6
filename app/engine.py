@@ -43,6 +43,60 @@ def device_for(key, settings):
     return 'CUDA0'
 
 
+MIB = 1024 * 1024
+# 与引擎 auto-fit 一致的运行时工作区预留：扩散 2048MiB、VAE 1024MiB
+GPU_RESERVE = {'diffusion_model': 2048 * MIB, 'vae': 1024 * MIB}
+
+
+def gpu_free_bytes():
+    """实时空闲显存（字节）；读不到返回 None。"""
+    try:
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            return int(pynvml.nvmlDeviceGetMemoryInfo(handle).free)
+        finally:
+            pynvml.nvmlShutdown()
+    except pynvml.NVMLError:
+        return None
+
+
+def params_backend_plan(settings):
+    """显存/内存动态布局：显存放得下就放显存，放不下放内存，**从不使用磁盘**。
+
+    顺序与引擎 auto-fit 一致（扩散 > 文本编码器 > VAE），并预留采样工作区；
+    返回 --params-backend 的取值，None 表示用户自定义了权重位置或模式未启用。
+    """
+    if not settings.get('resident_weights'):
+        return None
+    if '--params-backend' in extra_tokens(settings.get('extra_args')):
+        return None  # 用户显式指定，尊重用户
+    free = gpu_free_bytes()
+    if free is None:
+        free = 0
+    used, max_reserve, placements = 0, 0, []
+    for key, module in (('diffusion_model', 'diffusion'), ('text_encoder', 'te'), ('vae', 'vae')):
+        if not settings.get(key):
+            continue
+        cpu_target = (key == 'text_encoder' and settings.get('text_encoder_cpu')) or (key == 'vae' and settings.get('vae_cpu'))
+        if cpu_target:
+            placements.append((module, 'cpu'))
+            continue
+        try:
+            size = Path(settings[key]).stat().st_size
+        except OSError:
+            placements.append((module, 'cpu'))
+            continue
+        reserve = GPU_RESERVE.get(key, 0)
+        if used + size + max(max_reserve, reserve) <= free:
+            placements.append((module, 'CUDA0'))
+            used += size
+            max_reserve = max(max_reserve, reserve)
+        else:
+            placements.append((module, 'cpu'))
+    return ','.join(f'{module}={device}' for module, device in placements)
+
+
 def extra_tokens(raw):
     """User-supplied startup flags: one per line, appended verbatim as argv entries (never via a shell)."""
     tokens = []
@@ -80,13 +134,19 @@ def model_status(settings, loaded=None, component_info=None, individual_supporte
         resident = bool(exists and loaded and loaded.get(key) == value)
         residency = (component_info or {}).get(key)
         weights_loaded = resident if residency is None else bool(residency.get('loaded_tensors'))
+        if residency is not None:
+            # auto-fit 实际把该组件放到了显存还是内存
+            weights_placement = 'resident_gpu' if residency.get('device_buffer_bytes') else 'resident_ram'
+        elif active.get('resident_weights'):
+            weights_placement = 'dynamic'
+        else:
+            weights_placement = placement
         result.append({'key': key, 'label': label, 'path': value, 'name': path.name if path else '未配置',
                        'size': path.stat().st_size if exists else 0, 'state': state, 'detail': detail,
                        'optional': key == 'vision', 'device': device_for(key, active),
                        'active_name': Path(loaded[key]).name if loaded and loaded.get(key) else None,
                        'loaded': weights_loaded, 'residency': residency,
-                       'weight_placement': ('resident_gpu' if key == 'diffusion_model' else 'resident_ram')
-                                           if active.get('resident_weights') else placement,
+                       'weight_placement': weights_placement,
                        'eager_load': bool(active.get('resident_weights') or active.get('eager_load') or '--eager-load' in flags)})
     exe = engine_executable(ROOT, settings)
     if settings.get('resident_weights') and not (exe.parent / 'stable-diffusion.dll').is_file():
@@ -131,6 +191,8 @@ class Engine:
         self.power_stopping = False
         self.last_power_event = None
         self.component_info = None
+        # 'gpu' / 'ram' / None：上一次加载时 auto-fit 把扩散权重放在哪（仅用于状态展示）
+        self.resident_placement = None
         self.component_checked_at = 0.0
         self.component_operation = None
         self._last_tick = time.time()
@@ -342,6 +404,7 @@ class Engine:
             self.error = '推理引擎已退出，模型需重新加载'
             self.loaded_settings = None
             self.component_info = None
+            self.resident_placement = None
             self.pid, self.url, self.adopted = None, None, False
             self.registry.clear()
         return {'state': 'loading' if operating else self.state, 'error': self.error, 'active_job': self.active,
@@ -351,6 +414,7 @@ class Engine:
                 'last_release': self.last_release,
                 'pid': pid, 'adopted': self.adopted, 'draining': self.draining,
                 'engine_lost': self.resume_lost,
+                'placement': self.resident_placement,
                 'power': self.power | {'protection_enabled': self.store.settings().get('battery_protection', True),
                                        'blocked': self.power_blocked or self.power_stopping,
                                        'stopping': self.power_stopping, 'last_event': self.last_power_event},
@@ -549,10 +613,14 @@ class Engine:
             command += ['--llm_vision', settings['vision']]
         runtime = ROOT / 'runtime/stable-diffusion.cpp'
         env = os.environ.copy()
+        # 权重只许放显存/内存，绝不落磁盘（固态寿命）；显存与内存都放不下时宁可失败。
+        env['SD_NO_DISK'] = '1'
         if resident:
-            command += ['--params-backend', 'cpu,diffusion=cuda0']
-            env['SD_RESIDENT_WEIGHTS_ONLY'] = '1'
             env['PATH'] = str(runtime) + os.pathsep + env.get('PATH', '')
+        # 应用层动态布局：显存优先、放不下退内存，从不把权重放磁盘。
+        plan = params_backend_plan(settings)
+        if plan:
+            command += ['--params-backend', plan]
         log_path = ROOT / 'logs/engine.log'
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.process_lock:
@@ -624,6 +692,7 @@ class Engine:
         self.registry.clear()
         self.output_capabilities, self._png16_status = None, None
         self.component_info = None
+        self.resident_placement = None
         self._png16_checked_at = 0.0
 
     def unload(self):
@@ -795,14 +864,26 @@ class Engine:
             if component['loaded_tensors'] < component['tensors']:
                 info = self.request('POST', f'/sdcpp/v1/models/components/{key}/load', timeout=1800)['components']
                 component = info[key]
-            backing = 'device_buffer_bytes' if key == 'diffusion_model' else 'host_buffer_bytes'
+            # 权重最终放显存还是内存由引擎的 auto-fit 决定，两者都算「加载完成」；
+            # 这里只负责确认所有张量都已真实载入，然后再提交生成任务。
             if (not component['tensors'] or component['loaded_tensors'] != component['tensors']
-                    or not component[backing]):
-                raise RuntimeError(f'{key} 权重未全部驻留到指定设备，已停止任务')
+                    or not (component['device_buffer_bytes'] or component['host_buffer_bytes'])):
+                raise RuntimeError(f'{key} 权重未全部加载完成，已停止任务')
+        diffusion = info.get('diffusion_model') or {}
+        self.resident_placement = 'gpu' if diffusion.get('device_buffer_bytes') else 'ram'
         self.component_info = info
         self.component_checked_at = time.monotonic()
 
     def model_hashes(self, settings, cancelled=None):
+        # 持久化缓存：只有模型文件真的变了才重新读盘算 SHA256（避免每次重启再读 9GB）。
+        cache_path = self.store.data / 'model-hashes.json'
+        try:
+            disk_cache = json.loads(cache_path.read_text(encoding='utf-8'))
+            if not isinstance(disk_cache, dict):
+                disk_cache = {}
+        except (OSError, ValueError):
+            disk_cache = {}
+        changed = False
         result = {}
         for key in ('diffusion_model', 'text_encoder', 'vae', 'vision'):
             if not settings.get(key):
@@ -810,10 +891,22 @@ class Engine:
             path = Path(settings[key])
             stat = path.stat()
             signature = (str(path), stat.st_size, stat.st_mtime_ns)
+            disk_key = f'{signature[0]}|{signature[1]}|{signature[2]}'
             if signature not in self.hash_cache:
-                self.hash_cache[signature] = sha256(path, cancelled=lambda: self.stopping.is_set() or self.power_blocked
-                    or self.jobs.get(self.active, {}).get('_cancel', False) or (cancelled and cancelled()))
+                cached = disk_cache.get(disk_key)
+                if isinstance(cached, str) and len(cached) == 64:
+                    self.hash_cache[signature] = cached
+                else:
+                    self.hash_cache[signature] = sha256(path, cancelled=lambda: self.stopping.is_set() or self.power_blocked
+                        or self.jobs.get(self.active, {}).get('_cancel', False) or (cancelled and cancelled()))
+                    disk_cache[disk_key] = self.hash_cache[signature]
+                    changed = True
             result[key] = {'path': str(path), 'sha256': self.hash_cache[signature], 'bytes': stat.st_size}
+        if changed:
+            try:
+                cache_path.write_text(json.dumps(disk_cache, ensure_ascii=False, indent=1), encoding='utf-8')
+            except OSError:
+                pass
         return result
 
     def environment_record(self):
