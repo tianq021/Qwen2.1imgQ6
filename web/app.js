@@ -5,14 +5,14 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;',
 const gib = value => (value / 1024 ** 3).toFixed(2);
 const date = value => new Date(value * 1000).toLocaleString('zh-CN', {hour12:false});
 const state = {token:'', settings:null, status:null, images:[], jobs:[], selected:new Set(), vaultSelected:new Set(), filter:'all', grade:'all', category:'A', tags:new Set(), tagData:null, tagEditing:null, preview:null, input:null, gpuHistory:[], view:'studio', connected:false, modelActionBusy:false};
-const titles = {video:'视频工作台', blindbox:'怪图盲盒机', studio:'创作工作台', upscale:'AI 放大', outpaint:'AI 扩图', gallery:'我的图库', favorites:'收藏与预设', models:'模型与显存', vault:'私密库', settings:'设置'};
+const titles = {cards:'幻彩卡片', video:'视频工作台', blindbox:'怪图盲盒机', studio:'创作工作台', upscale:'AI 放大', outpaint:'AI 扩图', gallery:'我的图库', favorites:'收藏与预设', models:'模型与显存', vault:'私密库', settings:'设置'};
 const imageToolInstances = {};
 let toastTimer, searchTimer, passwordAction;
 let previewHidden=false;
 let generateBusy=false;
 let statusRequestId=0,draftReady=false,draftWarning=false;
 const DRAFT_KEY='qwen-generation-draft-v1';
-const DRAFT_FIELDS=['prompt','negative_prompt','width','height','steps','cfg','seed','batch_count','sampler','scheduler','vae_tiling','output-bit-depth','content_confirmed'];
+const DRAFT_FIELDS=['generation-category','generation-tags','prompt','negative_prompt','width','height','steps','cfg','seed','batch_count','sampler','scheduler','vae_tiling','output-bit-depth','content_confirmed'];
 
 function saveDraft() {
   if(!draftReady)return;
@@ -35,7 +35,7 @@ function restoreDraft() {
       $('#advanced-settings').open=draft.advanced===true;
     }
   }catch{toast('参数草稿无法读取，已使用默认参数。');}
-  updatePromptCount();updateRatio();updateBitDepth(state.status);draftReady=true;
+  updateTagNote();updatePromptCount();updateRatio();updateBitDepth(state.status);draftReady=true;
 }
 
 function toast(message) {
@@ -62,8 +62,14 @@ function safe(action) { return async event => {try {await action(event);} catch(
 
 function empty(title, text, icon='◇') {return `<div class="empty-state"><span>${icon}</span><h3>${esc(title)}</h3><p>${esc(text)}</p></div>`;}
 
-function navigate(view, {category='A', tag}={}) {
+function navigate(view, {category='A', tag, cardSource}={}) {
   if (!titles[view]) view = 'studio';
+  if(state.view==='studio' && !atelierCards.exitStudio()){
+    history.replaceState(null,'','#studio');return false;
+  }
+  if(state.view==='cards' && !atelierCards.leave()){
+    history.replaceState(null,'','#cards');return false;
+  }
   if(view==='gallery'){
     state.tags.clear();
     if(tag)state.tags.add(tag);
@@ -88,6 +94,7 @@ function navigate(view, {category='A', tag}={}) {
   $$('.nav-item').forEach(e => e.classList.toggle('active', e.dataset.view === view));
   $('#page-title').textContent = titles[view];
   if (location.hash !== '#' + view) history.replaceState(null, '', '#' + view);
+  if (view === 'cards' && state.token) atelierCards.enter(cardSource);
   if (view === 'gallery') refreshGallery().catch(e => toast(e.message));
   if (view === 'favorites') refreshFavorites().catch(e => toast(e.message));
   if (view === 'vault') refreshVault().catch(e => toast(e.message));
@@ -96,8 +103,21 @@ function navigate(view, {category='A', tag}={}) {
   window.scrollTo({top:0, behavior:'instant'});
 }
 
+function generationTags(){
+  return [...new Set($('#generation-tags').value.split(/[、，,]/).map(name=>name.trim()).filter(Boolean))];
+}
+function updateTagNote(){
+  const count=generationTags().length;
+  $('#generation-tag-note').textContent=count?'已选 '+count+' 个':'按提示词提取';
+}
+function generationClass(c){
+  const source={ai:'AI 判断',manual:'手选',keywords:'关键词'}[c.category_source];
+  return source&&CLASS_LABELS[c.category]?c.category+' '+CLASS_LABELS[c.category]+' · '+source:'';
+}
 function formConfig() {
+  const category=$('#generation-category').value,tags=generationTags();
   return {prompt:$('#prompt').value.trim(), negative_prompt:$('#negative_prompt').value,
+    ...(category?{category,category_source:'manual'}:{}),...(tags.length?{tags}:{}),
     width:+$('#width').value, height:+$('#height').value, steps:+$('#steps').value, cfg:+$('#cfg').value,
     seed:+$('#seed').value, batch_count:+$('#batch_count').value, sampler:$('#sampler').value,
     scheduler:$('#scheduler').value, vae_tiling:$('#vae_tiling').checked,
@@ -106,6 +126,9 @@ function formConfig() {
 }
 function restoreConfig(c) {
   const aliases = {...c, sampler:c.sampler || c.sampler_name || 'euler'};
+  $('#generation-category').value=c.category_source!=='keywords'&&Object.hasOwn(CLASS_LABELS,c.category)?c.category:'';
+  $('#generation-tags').value=Array.isArray(c.tags)&&c.category_source!=='keywords'?c.tags.join('、'):'';
+  updateTagNote();
   for (const key of ['prompt','negative_prompt','width','height','steps','cfg','seed','batch_count','sampler','scheduler']) {
     const el = $('#' + key);
     if (aliases[key] !== undefined && aliases[key] !== null) {
@@ -135,7 +158,7 @@ function updatePromptCount() {$('#prompt-count').textContent = `${$('#prompt').v
 function updateRatio() {
   const size = `${$('#width').value},${$('#height').value}`;
   let matched = false;
-  $$('.ratio[data-ratio]').forEach(b => {const on = b.dataset.ratio === size;if(on)matched = true;b.classList.toggle('selected', on);});
+  $$('.ratio[data-ratio]').forEach(b => {const on = b.dataset.ratio === size;if(on)matched = true;b.classList.toggle('selected', on);b.setAttribute('aria-pressed',String(on));});
   $('#ratio-custom').classList.toggle('active', !matched);
   saveDraft();
 }
@@ -154,7 +177,7 @@ function imageTagButton(image, tag, label, icon, className='button subtle') {
 const CLASS_LABELS={A:'正常',B:'轻度',C:'性相关',D:'极端'};
 function taxonomyBadges(image, taxonomy) {
   const category=(image.category||'A').toUpperCase();
-  const tags=(image.tags||[]).filter(name=>taxonomy.parents.get(name)===category);
+  const tags=(image.tags||[]).filter(name=>image.config?.category_source||taxonomy.parents.get(name)===category);
   const shown=tags.slice(0,5).map(name=>`<button type="button" class="tag-chip" data-action="filter-tag" data-parent="${category}" data-tag="${esc(name)}" title="按「${esc(name)}」筛选">${esc(name)}</button>`).join('');
   const more=tags.length>5?`<span class="tag-chip muted">+${tags.length-5}</span>`:'';
   const quality=image.quality==='F'?'<span class="grade-badge grade-f" title="'+esc(image.quality_reason||'质量差')+'">F</span>':'';
@@ -165,7 +188,7 @@ function card(image, {trash=false, taxonomy=state.tagData}={}) {
     ${trash?'<div class="trash-placeholder">⌫</div>':`<div class="card-media"><button class="card-image" data-action="detail" data-id="${image.id}" aria-label="查看 ${esc(image.name)}"><img src="/api/images/${image.id}/file?thumb=true" loading="lazy" alt="${esc(image.name)}"></button><label class="card-select"><input type="checkbox" data-select="${image.id}" ${state.selected.has(image.id)?'checked':''}> 比较</label><button class="card-favorite ${image.tag==='favorite'?'is-favorite':''}" data-action="favorite" data-id="${image.id}" data-tag="${image.tag}" title="${image.tag==='favorite'?'取消收藏':'收藏'}" aria-label="${image.tag==='favorite'?'取消收藏':'收藏'}" aria-pressed="${image.tag==='favorite'}">${image.tag==='favorite'?'♥':'♡'}</button><div class="card-quick-actions" role="group" aria-label="图片快捷操作">
       ${imageActionsMarkup(image, {compact:true})}
     </div></div>`}
-    <div class="image-card-info"><h3 title="${esc(image.name)}">${esc(image.name)}</h3><div><span>${image.width} × ${image.height}</span><span>${new Date(image.created*1000).toLocaleDateString('zh-CN')}</span>${taxonomyBadges(image,taxonomy)}</div>${trash?`<div class="trash-actions"><button class="button subtle trash-restore" data-action="restore" data-id="${image.id}">恢复文件</button><button class="button subtle image-trash-action" data-action="purge" data-id="${image.id}">彻底删除</button></div>`:''}</div></article>`;
+    <div class="image-card-info">${trash||image.tag==='blocked'?'':`<button type="button" class="hc-link" data-action="make-card" data-id="${esc(image.id)}" title="用这张图制作幻彩卡片">制卡</button>`}<h3 title="${esc(image.name)}">${esc(image.name)}</h3><div><span>${image.width} × ${image.height}</span><span>${new Date(image.created*1000).toLocaleDateString('zh-CN')}</span>${taxonomyBadges(image,taxonomy)}</div>${trash?`<div class="trash-actions"><button class="button subtle trash-restore" data-action="restore" data-id="${image.id}">恢复文件</button><button class="button subtle image-trash-action" data-action="purge" data-id="${image.id}">彻底删除</button></div>`:''}</div></article>`;
 }
 async function refreshImages() {
   state.images = await api('/images');
@@ -221,7 +244,8 @@ function selectCategory(category){
 }
 
 function usedCategoryTags(data,category) {
-  return data.dimensions.flatMap(dim=>dim.tags).filter(t=>t.category===category && t.category_count>0);
+  return data.dimensions.flatMap(dim=>dim.tags).map(t=>t.category===category?t:
+    {...t,category_count:t.other_categories?.[category]||0}).filter(t=>t.category_count>0);
 }
 
 function renderTagFilters() {
@@ -251,10 +275,11 @@ function renderTagEditor(){
   for(const dim of edit.taxonomy.dimensions){
     const active=[], other=[];
     for(const t of dim.tags){
-      if(t.category!==edit.category)continue;
+      if(!edit.generationLabels&&t.category!==edit.category)continue;
       const checked=edit.tags.has(t.name);
-      const group=t.category_count>0||checked?active:other;
-      group.push(`<label class="tag-check"><input type="checkbox" value="${esc(t.name)}" ${checked?'checked':''}> ${esc(t.name)} <small>${t.category_count}</small></label>`);
+      const count=t.category===edit.category?t.category_count:t.other_categories?.[edit.category]||0;
+      const group=count>0||checked?active:other;
+      group.push(`<label class="tag-check"><input type="checkbox" value="${esc(t.name)}" ${checked?'checked':''}> ${esc(t.name)} <small>${count}</small></label>`);
     }
     const groupMarkup=options=>`<div class="tag-group"><h4>${esc(dim.label)}</h4><div class="tag-group-items">${options.join('')}</div></div>`;
     if(active.length)used.push(groupMarkup(active));
@@ -265,7 +290,7 @@ function renderTagEditor(){
 }
 function updateEditingCount(){
   const edit=state.tagEditing;
-  const count=[...edit.tags].filter(name=>edit.taxonomy.parents.get(name)===edit.category).length;
+  const count=edit.generationLabels?edit.tags.size:[...edit.tags].filter(name=>edit.taxonomy.parents.get(name)===edit.category).length;
   $('#tag-count').textContent=`（已选 ${count}）`;
 }
 async function refreshFavorites() {
@@ -305,6 +330,7 @@ async function preview(identity) {
   updatePreviewVisibility();
 }
 function updatePreviewVisibility() {
+  atelierCards.syncCanvas();
   const button=$('#preview-visibility');
   button.disabled=!state.preview;
   button.textContent=previewHidden?'显示图片':'隐藏图片';
@@ -335,6 +361,10 @@ function imageProps(image) {
       {label:'SHA256',value:`${image.sha256.slice(0,16)}…${image.sha256.slice(-6)}`,full:image.sha256,mono:true}
     ]},
     {title:'提示词',prompt:c.prompt,negative:c.negative_prompt},
+    ...(generationClass(c)?[{title:'生成时的标签',rows:[
+      {label:'大标签',value:generationClass(c)},
+      {label:'小标签',value:Array.isArray(c.tags)&&c.tags.length?c.tags.join('、'):'无'}
+    ]}]:[]),
     {title:'采样参数',rows:[
       {label:'步数',value:c.steps??'未记录',missing:c.steps==null},
       {label:'CFG',value:c.cfg??'未记录',missing:c.cfg==null},
@@ -427,11 +457,13 @@ function imageActionsMarkup(image, {compact=false}={}) {
   const navigation=compact?button('detail','详情与分类')+button('preview','画布预览')+button('compare-select',state.selected.has(image.id)?'取消比较':'加入比较',`aria-pressed="${state.selected.has(image.id)}"`):'';
   const download=`<a class="${cls}" href="/api/images/${image.id}/file?download=true" title="${image.bit_depth===16?'下载 16 bit 原图':'下载原图'}">${!compact&&image.bit_depth===16?'下载 16 bit 原图':'下载原图'}</a>`;
   const export8=image.bit_depth===16?`<a class="${cls}${compact?' card-export8':''}" href="/api/images/${image.id}/export?depth=8">导出 8 bit 副本</a>`:'';
-  return tags+navigation+button('reuse','复用参数')+download+button('export','导出配置')+button('tag',image.tag==='blocked'?'取消隐藏':'隐藏图片',`data-tag="${image.tag==='blocked'?'none':'blocked'}" data-tag-kind="blocked" aria-pressed="${image.tag==='blocked'}"`)+button('encrypt',compact?'加密':'加密至私密库')+button('trash','移入回收站')+export8;
+  const makeCard=!compact&&!image.deleted&&image.tag!=='blocked'?button('make-card','制作幻彩卡片'):'';
+  return tags+navigation+makeCard+button('reuse','复用参数')+download+button('export','导出配置')+button('tag',image.tag==='blocked'?'取消隐藏':'隐藏图片',`data-tag="${image.tag==='blocked'?'none':'blocked'}" data-tag-kind="blocked" aria-pressed="${image.tag==='blocked'}"`)+button('encrypt',compact?'加密':'加密至私密库')+button('trash','移入回收站')+export8;
 }
 function metadataMarkup(image, actions=true) {
   const c=image.config;
   const fields=[['尺寸',`${image.width} × ${image.height}`],['文件大小',image.size?((image.size/1024**2).toFixed(2)+' MiB'):'未记录'],['文件色深',image.bit_depth?`${image.bit_depth} bit / 通道`:'未记录'],['种子',c.seed??'未记录'],['步数',c.steps??'未记录'],['CFG',c.cfg??'未记录'],['采样器',c.sampler||c.sampler_name||'未记录'],['调度器',c.scheduler||'未记录'],['生成耗时',c.elapsed_seconds!=null?c.elapsed_seconds.toFixed(1)+' 秒':'历史图未记录'],[c.generated_at?'生成时间':'文件修改时间',date(c.generated_at||image.created)]];
+  if(generationClass(c))fields.push(['生成时的大标签',generationClass(c)],['生成时的小标签',Array.isArray(c.tags)&&c.tags.length?c.tags.join('、'):'无']);
   if(image.bit_depth===16)fields.push(['引擎声明',c.bit_depth_engine_declared!=null?`${c.bit_depth_engine_declared} bit / 通道`:'未记录'],['精度来源',c.precision_source||'未记录']);
   const depthNote=image.bit_depth===16?'':'<p class="small muted">原图为 8 bit：无法导出真正的 16 bit 文件。</p>';
   return `<div class="detail-info"><h3>画面描述</h3><p class="prompt-text">${esc(c.prompt||'原文件未提供可解析的文字提示词。')}</p>${c.negative_prompt?`<h3>反向提示词</h3><p class="prompt-text">${esc(c.negative_prompt)}</p>`:''}<div class="metadata-grid">${fields.map(([k,v])=>`<div><small>${esc(k)}</small>${esc(v)}</div>`).join('')}</div><h3>模型</h3><p class="small muted">${esc(c.model||c.models?.diffusion_model?.path||'未记录')}</p><h3>SHA256 · 图片文件</h3><div class="hash">${esc(image.sha256)}</div><p class="small muted" style="margin-top:12px">${esc(c.reproducibility||'复用参数不能保证跨软件或跨硬件逐像素复现。')}</p>${actions?`<div class="detail-actions">${imageActionsMarkup(image)}</div>`:''}${depthNote}<details><summary>完整配置与原始元数据</summary><pre>${esc(JSON.stringify({config:c,metadata:image.metadata},null,2))}</pre></details></div>`;
@@ -454,7 +486,7 @@ async function detail(identity, editTags=false) {
     const taxonomy=state.view==='gallery' && state.tagData ? state.tagData : await loadTagData(state.view==='favorites'?'favorite':'all');
     if(!dialog.open||request!==detailRequest)return;
     const originalTags=Array.isArray(image.tags)?image.tags:JSON.parse(image.tags||'[]');
-    state.tagEditing={id:identity,category:image.category||'A',tags:new Set(originalTags),originalTags,taxonomy};
+    state.tagEditing={id:identity,generationLabels:!!image.config?.category_source,category:image.category||'A',tags:new Set(originalTags),originalTags,taxonomy};
     $('#image-detail .detail-info').prepend($('#detail-classification').content.cloneNode(true));
     renderTagEditor();
     if(editTags){
@@ -722,7 +754,7 @@ function renderJobs(jobs) {
   const newlyCompleted=jobs.find(j=>j.status==='completed'&&!state.jobs.some(old=>old.id===j.id&&old.status==='completed'));
   state.jobs=jobs;
   $('#job-count').textContent=jobs.length||'';
-  $('#jobs').innerHTML=jobs.slice(0,5).map(j=>`<div class="job"><div class="job-head"><strong>${esc(jobStatus(j))} <span class="muted small">${j.config.width} × ${j.config.height} · ${j.config.steps} 步</span></strong><span class="small muted">${j.started?'已用 '+durationText(j.time_estimate?.elapsed_seconds??Math.max(0,(j.finished||Date.now()/1000)-j.started)):''} ${['queued','running'].includes(j.status)?`<button type="button" class="text-button" data-action="cancel" data-id="${j.id}" ${j.cancellation_requested?'disabled':''}>${j.cancellation_requested?'正在取消…':'取消'}</button>`:''}</span></div><p>${esc(j.stage||'')} ${j.step?`· ${j.step}/${j.total_steps} 步`:''}</p>${['running','queued'].includes(j.status)?`<div class="memory-track"><i style="width:${Math.round(j.progress*100)}%"></i></div>`:''}${jobEstimateMarkup(j)}${j.error?`<p class="job-error">${esc(j.error)}</p>`:''}${j.image_ids?.length?`<button class="text-button" data-action="preview" data-id="${j.image_ids[0]}">查看生成结果 ↗</button>`:''}</div>`).join('')||'<div class="empty-small">还没有生成任务。灵感准备好了就开始吧。</div>';
+  $('#jobs').innerHTML=jobs.slice(0,5).map(j=>`<div class="job"><div class="job-head"><strong>${esc(jobStatus(j))} <span class="muted small">${j.config.width} × ${j.config.height} · ${j.config.steps} 步</span></strong><span class="small muted">${j.started?'已用 '+durationText(j.time_estimate?.elapsed_seconds??Math.max(0,(j.finished||Date.now()/1000)-j.started)):''} ${['queued','running'].includes(j.status)?`<button type="button" class="text-button" data-action="cancel" data-id="${j.id}" ${j.cancellation_requested?'disabled':''}>${j.cancellation_requested?'正在取消…':'取消'}</button>`:''}</span></div><p>${generationClass(j.config)?esc(generationClass(j.config))+' · ':''}${esc(j.stage||'')} ${j.step?`· ${j.step}/${j.total_steps} 步`:''}</p>${['running','queued'].includes(j.status)?`<div class="memory-track"><i style="width:${Math.round(j.progress*100)}%"></i></div>`:''}${jobEstimateMarkup(j)}${j.error?`<p class="job-error">${esc(j.error)}</p>`:''}${j.image_ids?.length?`<button class="text-button" data-action="preview" data-id="${j.image_ids[0]}">查看生成结果 ↗</button>`:''}</div>`).join('')||'<div class="empty-small">还没有生成任务。灵感准备好了就开始吧。</div>';
   $('#benchmark-table').innerHTML=jobs.length?`<table class="benchmark-table"><thead><tr><th>分辨率</th><th>数量 / 步数</th><th>结果</th><th>总耗时</th></tr></thead><tbody>${jobs.slice(0,12).map(j=>`<tr><td>${j.config.width} × ${j.config.height}</td><td>${j.config.batch_count} 张 / ${j.config.steps} 步</td><td>${esc(jobStatus(j))}</td><td>${j.finished&&j.started?(j.finished-j.started).toFixed(1)+' s':'—'}</td></tr>`).join('')}</tbody></table>`:'<div class="empty-small">尚无实测记录。模型齐备后，从低分辨率、单张开始逐级验证。</div>';
   if(newlyCompleted){refreshImages().catch(e=>toast(e.message));if(newlyCompleted.image_ids?.length)preview(newlyCompleted.image_ids[0]).catch(e=>toast(e.message));}
 }
@@ -1076,8 +1108,14 @@ document.addEventListener('click',safe(async event=>{
       toast(operation==='load'?'开始加载所选组件权重':'开始释放所选组件权重');
     });
   }
+  if(action==='make-card'){
+    $('#image-dialog').close();
+    if(state.view==='studio')atelierCards.studio(id);
+    else navigate('cards',{cardSource:id});
+    return;
+  }
   if(action==='detail'||action==='edit-tags'){await detail(id,action==='edit-tags');return;}
-  if(action==='preview'){navigate('studio');await preview(id);}
+  if(action==='preview' && navigate('studio')!==false)await preview(id);
   if(action==='cycle-grade'){
     const order=['A','B','C','D','E'];
     const current=(button.dataset.grade||'E').toUpperCase();
@@ -1170,6 +1208,21 @@ $('#generation-form').addEventListener('submit',safe(async event=>{
   try{await api('/jobs',{method:'POST',body:formConfig()});toast('任务已加入队列');renderJobs(await api('/jobs'));}
   finally{generateBusy=false;if(state.status)renderStatus(state.status);}
 }));
+$('#generation-tags').addEventListener('input',updateTagNote);
+$('#generation-tag-panel').addEventListener('toggle',safe(async()=>{
+  const select=$('#generation-tag-picker');
+  if(!$('#generation-tag-panel').open||select.options.length>1)return;
+  const data=await api('/generation/labels');
+  select.innerHTML='<option value="">从图库添加标签…</option>'+data.dimensions.map(dim=>
+    `<optgroup label="${esc(dim.label)}">${dim.tags.map(t=>`<option value="${esc(t)}">${esc(t)}</option>`).join('')}</optgroup>`).join('');
+}));
+$('#generation-tag-picker').addEventListener('change',event=>{
+  const tag=event.target.value;
+  if(!tag)return;
+  $('#generation-tags').value=[...new Set([...generationTags(),tag])].join('、');
+  event.target.value='';
+  updateTagNote();saveDraft();
+});
 $('#prompt').addEventListener('input',updatePromptCount);
 $('#generation-form').addEventListener('input',updateGenerateAvailability);
 $('#generation-form').addEventListener('change',updateGenerateAvailability);
@@ -1189,7 +1242,7 @@ $('#ratio-custom').addEventListener('click',()=>{
     updateRatio();
   });
 });
-$('#reset-form').addEventListener('click',()=>{if(!confirm('重置当前输入和生成参数？'))return;$('#generation-form').reset();clearInput();updatePromptCount();updateRatio();updateBitDepth(state.status);});
+$('#reset-form').addEventListener('click',()=>{if(!confirm('重置当前输入和生成参数？'))return;$('#generation-form').reset();updateTagNote();clearInput();updatePromptCount();updateRatio();updateBitDepth(state.status);});
 $('#save-preset').addEventListener('click',safe(savePreset));$('#save-preset-here').addEventListener('click',safe(savePreset));
 $('#open-presets').addEventListener('click',safe(async()=>{
   const menu=$('#preset-menu');
@@ -1213,7 +1266,7 @@ document.addEventListener('keydown',event=>{
   if(event.key==='Escape'){$('#preset-menu').classList.add('hidden');toggleCanvasProps(false);}
   if(event.key!=='ArrowLeft'&&event.key!=='ArrowRight')return;
   if(document.querySelector('dialog[open]')||event.target.closest('input,textarea,select'))return;
-  if(state.view!=='studio'||!state.preview)return;
+  if(state.view!=='studio'||atelierCards.inStudio()||!state.preview)return;
   event.preventDefault();
   stepPreview(event.key==='ArrowLeft'?-1:1).catch(error=>toast(error.message));
 });
@@ -1277,7 +1330,7 @@ $('#image-dialog').addEventListener('submit',safe(async event=>{
   const edit=state.tagEditing;
   const fields=event.target.querySelector('fieldset');
   if(!edit||fields.disabled)return;
-  const belongs=name=>edit.taxonomy.parents.get(name)===edit.category;
+  const belongs=name=>edit.generationLabels||edit.taxonomy.parents.get(name)===edit.category;
   const tags=[...edit.originalTags.filter(name=>!belongs(name)), ...[...edit.tags].filter(belongs)];
   fields.disabled=true;
   try{

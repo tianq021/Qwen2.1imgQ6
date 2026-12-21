@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from app import engine as engine_module
 from app.engine import Engine
-from app.storage import ROOT, Store
+from app.storage import Store
 
 
 class EngineLifecycleTests(unittest.TestCase):
@@ -17,6 +17,10 @@ class EngineLifecycleTests(unittest.TestCase):
         root.mkdir(exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=root)
         self.store = Store(Path(self.temp.name))
+        self.enterContext(patch.object(engine_module, 'ROOT', self.store.root))
+        self.executable = self.store.root / 'runtime/stable-diffusion.cpp/sd-server.exe'
+        self.executable.parent.mkdir(parents=True)
+        self.executable.touch()
         models = Path(self.temp.name) / 'models'
         models.mkdir()
         for name in ('diffusion.gguf', 'text.gguf', 'vae.safetensors', 'vision.gguf'):
@@ -42,7 +46,7 @@ class EngineLifecycleTests(unittest.TestCase):
         return engine
 
     def write_registry(self, pid=4242, port=7999):
-        exe = str(ROOT / 'runtime/stable-diffusion.cpp/sd-server.exe')
+        exe = str(self.executable)
         (self.store.data / 'engine.json').write_text(json.dumps(
             {'pid': pid, 'port': port, 'exe': exe, 'started': time.time(),
              'settings': self.store.settings()}), encoding='utf-8')

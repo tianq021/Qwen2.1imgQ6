@@ -328,3 +328,13 @@ body.light .vault-card-actions .vault-delete{color:#a52b40;border-color:#d7a5af}
 .studio-model-perf-title{font-size:12px;color:var(--muted);font-weight:500;letter-spacing:.04em}
 .studio-model-perf .studio-resource-meters{margin:0}
 @media(max-width:1280px){.studio-model-wide-body{grid-template-columns:1fr}}
+
+/* Generation labels use the same vocabulary as the gallery. */
+.generation-labels{display:flex;align-items:center;gap:12px;margin-top:15px;font-size:12px}
+.generation-labels label{white-space:nowrap}
+.generation-labels select{min-width:0;flex:1;padding:7px 10px;font-size:12px}
+#generation-tag-panel{margin-top:9px;font-size:11px}
+#generation-tag-panel summary{cursor:pointer}
+#generation-tag-note{color:var(--muted);margin-left:6px}
+#generation-tag-panel :is(select,input){width:100%;min-width:0;margin-top:7px;font-size:11px}
+#generation-tag-panel small{display:block;margin-top:6px;color:var(--muted)}

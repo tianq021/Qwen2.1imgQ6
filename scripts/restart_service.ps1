@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([switch]$DryRun)
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +39,8 @@ if (-not $conn) {
     exit 0
 }
 $listenerPid = [int]$conn.OwningProcess
+$webProcess = Get-Process -Id $listenerPid -ErrorAction Stop
+$webStarted = $webProcess.StartTime
 
 # The listener must identify itself as this app, otherwise never touch it.
 $session = $null
@@ -65,18 +67,24 @@ if ($chain.Count -eq 0) {
     Write-Host "[错误] 端口 $port 的监听进程不是通过 run.py 启动的，为避免误杀，本次不做任何操作。"
     exit 2
 }
-$rootProc = $chain[$chain.Count - 1]
 Write-Host "      当前服务 PID $listenerPid，启动链：$(($chain | ForEach-Object { $_.ProcessId }) -join ' -> ')"
 
 $busy = $false
 try {
     $headers = @{ 'X-Studio-Token' = [string]$session.token }
     $status = Get-Json "$base/api/status" $headers
-    if ($status.engine.active -or $status.engine.state -eq 'loading') { $busy = $true }
+    if (-not $status.engine.state) { throw '缺少引擎状态' }
+    if ($status.engine.active_job -or $status.engine.queued -or $status.engine.component_operation -or
+        $status.engine.draining -or $status.engine.state -eq 'loading') { $busy = $true }
+    if ($status.engine.pid) {
+        if ($listenerPid -eq $status.engine.pid) { throw '引擎与网页进程无法区分' }
+        Write-Host "      保留独立推理引擎 PID $($status.engine.pid)。"
+    }
     $jobs = @(Get-Json "$base/api/image-tools/jobs" $headers)
     if (@($jobs | Where-Object { $_.status -eq 'queued' -or $_.status -eq 'running' }).Count -gt 0) { $busy = $true }
 } catch {
-    Write-Host "      无法读取任务状态（$($_.Exception.Message)），按空闲处理。"
+    Write-Host "[错误] 无法确认任务状态（$($_.Exception.Message)），未停止服务。"
+    exit 2
 }
 
 if ($busy) {
@@ -92,18 +100,25 @@ if ($busy) {
 }
 
 if ($DryRun) {
-    Write-Host "[DryRun] 将结束进程树 PID $($rootProc.ProcessId)，等待端口释放，然后由 cmd 启动新服务；本次未做任何修改。"
+    Write-Host "[DryRun] 仅停止网页后端 PID $listenerPid，等待端口释放，再由启动器重启。此次未做任何修改。"
     exit 0
 }
 
-Write-Host "[2/3] 停止旧服务（进程树 PID $($rootProc.ProcessId)）..."
-& taskkill.exe /PID $rootProc.ProcessId /T /F | Out-Null
+# Only the verified web listener owns this port. Its Python launcher exits
+# when the child exits. Do not terminate the tree containing detached workers.
+$currentOwner = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction Stop | Select-Object -First 1
+if ($currentOwner.OwningProcess -ne $listenerPid -or $webProcess.HasExited -or
+    (Get-Process -Id $listenerPid -ErrorAction Stop).StartTime -ne $webStarted) {
+    Write-Host '[错误] 监听进程已改变，取消本次重启。'
+    exit 2
+}
+Write-Host "[2/3] 仅停止工作台网页后端 PID $listenerPid ..."
+Stop-Process -InputObject $webProcess -ErrorAction Stop
 $freed = $false
 for ($i = 0; $i -lt 60; $i++) {
     Start-Sleep -Milliseconds 250
     $still = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
-    $alive = Get-Process -Id $rootProc.ProcessId -ErrorAction SilentlyContinue
-    if (-not $still -and -not $alive) {
+    if (-not $still -and $webProcess.HasExited) {
         $freed = $true
         break
     }

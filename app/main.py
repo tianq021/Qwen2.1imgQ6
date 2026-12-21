@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .engine import Engine, extra_tokens, model_status, same_context
+from .generation_time import estimate_generation_time
 from .storage import ROOT, Store
 from .png16 import read_header
 from .resources import resource_snapshot
@@ -29,6 +30,7 @@ from .vault import Vault
 from .image_tools import image_tool_routes
 from .wan_video import video_routes
 from .blindbox import blindbox_routes
+from .cards import card_routes
 
 
 class Generation(BaseModel):
@@ -50,6 +52,12 @@ class Generation(BaseModel):
     output_bit_depth: Literal[8, 16] = 8
     input_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     content_confirmed: bool = False
+    category: Literal['A', 'B', 'C', 'D'] | None = Field(
+        default=None, description='生成前由调用 AI 或用户选定的大标签', exclude_if=lambda v: v is None)
+    tags: list[str] | None = Field(default=None, max_length=64, description='图库小标签，省略时从正向提示词提取',
+                                   exclude_if=lambda v: v is None)
+    category_source: Literal['ai', 'manual', 'keywords'] | None = Field(
+        default=None, description='AI 判断、手选或兼容旧客户端的关键词分类', exclude_if=lambda v: v is None)
 
     @field_validator('width', 'height')
     @classmethod
@@ -175,6 +183,7 @@ def create_app(root=ROOT):
     app.state.image_tools = image_tools
     app.include_router(tool_router)
     app.include_router(video_routes(store, engine))
+    app.include_router(card_routes(store))
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=['127.0.0.1', 'localhost', 'testserver'])
 
     @app.middleware('http')
@@ -226,6 +235,18 @@ def create_app(root=ROOT):
     @app.get('/api/settings')
     def get_settings():
         return store.settings()
+
+    @app.get('/api/estimate')
+    def estimate(width: int, height: int, steps: int, cfg: float = 1.0, batch_count: int = 1,
+                 model: Literal['current', 'Q4_K', 'Q6_K'] = 'current',
+                 sampler: Literal['euler', 'euler_a', 'heun', 'dpm++2m'] = 'euler',
+                 scheduler: Literal['default', 'simple', 'discrete', 'karras'] = 'default',
+                 vae_tiling: bool | None = None, output_bit_depth: int = 8):
+        """查询文生图单张与整批参考耗时，不加载模型或提交任务。"""
+        return estimate_generation_time(store.root, width, height, steps, cfg=cfg,
+                                        batch_count=batch_count, model=model, sampler=sampler,
+                                        scheduler=scheduler, vae_tiling=vae_tiling,
+                                        output_bit_depth=output_bit_depth)
 
     @app.put('/api/settings')
     def put_settings(value: Settings):
@@ -283,6 +304,10 @@ def create_app(root=ROOT):
     @app.get('/api/gallery/grades')
     def grades():
         return store.grade_counts()
+
+    @app.get('/api/generation/labels')
+    def generation_labels():
+        return store.generation_options()
 
     @app.get('/api/gallery/taxonomy')
     def taxonomy(tag: str = 'all'):
@@ -418,7 +443,9 @@ def create_app(root=ROOT):
             raise ValueError('提示词触发已约定的内容限制，请修改')
         if value.input_id and not (store.data / 'inputs' / f'{value.input_id}.png').is_file():
             raise ValueError('参考图不存在，请重新上传')
-        return engine.submit(value.model_dump() | (metadata or {}))
+        config = value.model_dump() | (metadata or {})
+        config.update(store.generation_labels(value.prompt, value.category, value.tags, value.category_source))
+        return engine.submit(config)
 
     @app.post('/api/jobs', status_code=202)
     def generate(value: Generation):

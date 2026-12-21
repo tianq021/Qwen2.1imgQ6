@@ -6,17 +6,20 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from app.engine import Engine
+from app.engine import Engine, GPU_RESERVE, params_backend_plan
 from app.power import interpret_power
 from app.storage import ROOT, Store
 
 
 class ComponentTests(unittest.TestCase):
     def setUp(self):
+        (ROOT / '.tmp').mkdir(exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.tmp')
         self.store = Store(Path(self.temp.name))
         runtime = self.store.root / 'runtime/stable-diffusion.cpp'
         runtime.mkdir(parents=True)
+        (runtime / 'sd-server.exe').touch()
+        self.enterContext(patch('app.engine.ROOT', self.store.root))
         (runtime / 'component-build.json').write_text(json.dumps({'individual_preload_supported': True}))
         settings = self.store.settings()
         for key in ('diffusion_model', 'text_encoder', 'vae', 'vision'):
@@ -69,17 +72,28 @@ class ComponentTests(unittest.TestCase):
         self.assertIs(self.engine.process, process)
 
     def test_resident_launch_uses_private_runtime_and_explicit_weight_devices(self):
-        settings = self.store.settings() | {'resident_weights': True, 'eager_load': False}
+        settings = self.store.settings() | {'resident_weights': True, 'eager_load': False,
+                                           'text_encoder_cpu': True, 'vae_cpu': False}
         process = Mock(pid=99999999)
         process.poll.return_value = None
         with patch('app.engine.ROOT', self.store.root), patch('app.engine.subprocess.Popen', return_value=process) as launch, \
+             patch('app.engine.gpu_free_bytes', return_value=8 * 1024**3), \
              patch.object(self.engine, 'request', return_value={'state': 'ready'}):
             self.engine._load(settings)
             command = launch.call_args.args[0]
             self.assertEqual(Path(command[0]).parent.name, 'resident')
-            self.assertEqual(command[command.index('--params-backend') + 1], 'cpu,diffusion=cuda0')
+            self.assertEqual(command[command.index('--params-backend') + 1], 'diffusion=CUDA0,vae=CUDA0,te=cpu')
             self.assertIn('--eager-load', command)
-            self.assertEqual(launch.call_args.kwargs['env']['SD_RESIDENT_WEIGHTS_ONLY'], '1')
+            self.assertEqual(launch.call_args.kwargs['env']['SD_NO_DISK'], '1')
+
+    def test_resident_plan_keeps_gpu_candidates_together_at_memory_boundary(self):
+        settings = self.store.settings() | {'resident_weights': True, 'text_encoder_cpu': True, 'vae_cpu': False}
+        required = GPU_RESERVE['diffusion_model'] + sum(
+            Path(settings[key]).stat().st_size for key in ('diffusion_model', 'vae'))
+        for free in (None, required - 1, required):
+            with self.subTest(free=free), patch('app.engine.gpu_free_bytes', return_value=free):
+                device = 'CUDA0' if free == required else 'cpu'
+                self.assertEqual(params_backend_plan(settings), f'diffusion={device},vae={device},te=cpu')
 
     def test_resident_preparation_reuses_complete_weights_and_loads_released_component(self):
         settings = self.store.settings() | {'resident_weights': True}
@@ -96,9 +110,15 @@ class ComponentTests(unittest.TestCase):
         with patch.object(self.engine, 'request', return_value=snapshot(True)) as request:
             self.engine.prepare_resident_weights(settings, lambda: False)
             request.assert_called_once_with('GET', '/sdcpp/v1/models/components', timeout=5)
-        misplaced = snapshot(True)
-        misplaced['components']['diffusion_model']['device_buffer_bytes'] = 0
-        with patch.object(self.engine, 'request', return_value=misplaced), self.assertRaisesRegex(RuntimeError, '未全部驻留'):
+        self.assertEqual(self.engine.resident_placement, 'gpu')
+        host = snapshot(True)
+        host['components']['diffusion_model'].update(device_buffer_bytes=0, host_buffer_bytes=16)
+        with patch.object(self.engine, 'request', return_value=host):
+            self.engine.prepare_resident_weights(settings, lambda: False)
+        self.assertEqual(self.engine.resident_placement, 'ram')
+        missing = snapshot(True)
+        missing['components']['diffusion_model']['device_buffer_bytes'] = 0
+        with patch.object(self.engine, 'request', return_value=missing), self.assertRaisesRegex(RuntimeError, '未全部加载'):
             self.engine.prepare_resident_weights(settings, lambda: False)
 
     def test_context_ready_during_component_bootstrap_still_blocks_other_operations(self):

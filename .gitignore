@@ -4,6 +4,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+node_modules/
 
 # 模型与运行时（体积大，按 README 自行构建）
 models/
@@ -15,6 +16,12 @@ data/
 outputs/
 图片/
 logs/
+/幻彩卡片/
+/幻彩卡片-*.png
+/幻彩卡片-*.jpg
+/scripts/bulk_gen.stop
+/scripts/bulk_monitor.stop
+/scripts/bulk_monitor_status.json
 
 # 内部记录 / 个人资料（只留本地，不进入仓库）
 MEMORY.md
@@ -53,6 +60,7 @@ handoff-*/
 Qwen2.1imgQ6_*.md
 
 # 本地备份 / 临时归档（不入库）
+/历史/
 _bak_*/
 _bak_*
 _待删_*/

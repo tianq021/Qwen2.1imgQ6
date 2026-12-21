@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.main import create_app
-from app.image_tools import (alpha_profile, flatten_alpha, geometry, compose_preserved, verify_preserved,
+from app.image_tools import (MODEL_REL, alpha_profile, flatten_alpha, geometry, compose_preserved, verify_preserved,
                              image8, OutpaintParams)
 from app.storage import ROOT
 from app.power import interpret_power
@@ -28,6 +28,7 @@ def png(size=(32, 32), color='red', mode='RGB'):
 
 class ImageToolTests(unittest.TestCase):
     def setUp(self):
+        (ROOT / '.tmp').mkdir(exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=ROOT / '.tmp')
         self.root = Path(self.temp.name)
         self.app = create_app(self.root)
@@ -327,12 +328,20 @@ class ImageToolTests(unittest.TestCase):
         self.exercise_cli_stop('timeout')
 
     def test_resident_qwen_does_not_block_verified_upscale(self):
-        evidence = {'upscale': {'verified':True,'resident_verified':True,'scale':4,
-                              'model_sha256':'hash','cli_sha256':'hash','library_sha256':'hash'}}
-        with patch.object(self.tools,'evidence',return_value=evidence), \
-             patch.object(self.tools,'digest',return_value='hash'), \
+        runtime = self.root / 'runtime/stable-diffusion.cpp'
+        files = {'model': self.root / MODEL_REL, 'cli': runtime / 'sd-cli.exe',
+                 'library': runtime / 'stable-diffusion.dll'}
+        record = {'verified': True, 'resident_verified': True, 'scale': 4}
+        for key, path in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(key.encode())
+            record[key + '_sha256'] = self.tools.digest(path)
+        with patch('app.image_tools.ROOT', self.root), \
+             patch.object(self.tools, 'evidence', return_value={'upscale': record}), \
              patch.object(self.engine,'_engine_alive',return_value=(True,123)):
             self.assertTrue(self.tools.capabilities()['upscale']['available'])
+            files['model'].write_bytes(b'changed')
+            self.assertFalse(self.tools.capabilities()['upscale']['available'])
 
     def test_low_resources_reject_before_loading_or_enqueuing(self):
         item = self.upload()

@@ -211,7 +211,15 @@ class StudioTests(unittest.TestCase):
         rejected=self.client.post('/api/assistant/chat',json={'messages':[{'role':'user','content':'x'},{'role':'assistant','content':'y','image_ids':[identity]},{'role':'user','content':'z'}]},headers=self.headers)
         self.assertEqual(rejected.status_code,422)
 
+    def install_runtime_fixture(self):
+        # Both tests validate the executable path without starting inference.
+        runtime = self.root / 'runtime/stable-diffusion.cpp'
+        runtime.mkdir(parents=True, exist_ok=True)
+        (runtime / 'sd-server.exe').touch()
+        self.enterContext(patch('app.engine.ROOT', self.root))
+
     def test_startup_flags_and_profiles(self):
+        self.install_runtime_fixture()
         from app.engine import extra_tokens
         settings=self.client.get('/api/settings').json()
         bad=settings|{'extra_args':'--vae-tiling\noops'}
@@ -546,6 +554,7 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(self.client.get('/api/settings').json(), settings)
 
     def test_diffusion_override_is_local_to_the_submitted_job(self):
+        self.install_runtime_fixture()
         engine = self.app.state.engine
         settings = self.client.get('/api/settings').json()
         variant = Path(settings['diffusion_model']).with_name('fixture-Q4_K.gguf')

@@ -10,6 +10,8 @@ if not exist ".venv\Scripts\python.exe" (
   exit /b 1
 )
 
+set "BROWSER_ARG="
+if /i "%~1"=="--no-browser" set "BROWSER_ARG=--no-browser"
 set "DRY="
 if /i "%~1"=="-dryrun" set "DRY=-DryRun"
 
@@ -30,7 +32,7 @@ if defined DRY (
 echo.
 echo 正在启动 Qwen Atelier（保持本窗口打开；关闭窗口即停止服务）...
 set "PYTHONIOENCODING=utf-8"
-".venv\Scripts\python.exe" run.py
+".venv\Scripts\python.exe" run.py %BROWSER_ARG%
 set "CODE=%ERRORLEVEL%"
 if not "%CODE%"=="0" (
   echo.

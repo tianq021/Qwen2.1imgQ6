@@ -275,13 +275,41 @@ class Store:
             return (dims.get(info['dimension'], {}).get('order', 99), -(info['weight'] or 1), name)
         return sorted(unique, key=sort_key)
 
+    def generation_options(self):
+        _, dims, _ = self.taxonomy_map()
+        return {'categories': {'A': '正常', 'B': '轻度', 'C': '性相关', 'D': '极端'},
+                'dimensions': [{'label': dim['label'], 'tags': dim['names']}
+                               for dim in sorted(dims.values(), key=lambda d: d['order'])]}
+
+    def generation_labels(self, prompt, category=None, names=None, source=None):
+        """Resolve labels before queuing. A supplied category wins over every tag hint."""
+        if category is None and source in ('ai', 'manual'):
+            raise ValueError('请先选择大标签 A、B、C 或 D')
+        if category is not None and source == 'keywords':
+            # Keep a supplied category when a caller reuses a previously automatic job.
+            source = 'manual'
+        if names is None:
+            names = self.auto_tags(prompt)
+        else:
+            _, _, valid = self.taxonomy_map()
+            names = list(dict.fromkeys(name.strip() for name in names))
+            unknown = [name for name in names if name not in valid]
+            if unknown:
+                raise ValueError('请使用图库已有小标签，无法识别：' + '、'.join(unknown[:5])[:160])
+            names = self.order_tags(names)
+        if category is None:
+            category = self.derive_class(names)
+            source = 'keywords'
+        return {'category': category, 'tags': names, 'category_source': source or 'manual'}
+
     def derive_class(self, names):
         tx, _, tags = self.taxonomy_map()
         priority = tx.get('class_priority') or ['X', 'C', 'B', 'A']
         scores = {}
         for name in names:
             info = tags.get(name)
-            if not info or not info['hint']:
+            # 衣着与角色设定本身不决定大类。仍保留小标签和原有的词表分组。
+            if not info or not info['hint'] or name in ('女仆装', '猫娘'):
                 continue
             scores[info['hint']] = scores.get(info['hint'], 0) + (info['weight'] or 1)
         if not scores:
@@ -312,12 +340,15 @@ class Store:
         tx, dims, tags = self.taxonomy_map()
         scope, params = self._gallery_scope(tag)
         with self.db() as db:
-            rows = db.execute('SELECT category, tags FROM images WHERE ' + scope, params).fetchall()
+            rows = db.execute("""SELECT category, tags,
+                              CASE WHEN json_valid(config) THEN json_extract(config,'$.category_source') END AS assigned
+                              FROM images WHERE """ + scope, params).fetchall()
         total = len(rows)
         classes = {category_code(key): value for key, value in tx.get('classes', {}).items()}
         class_counts = {key: 0 for key in classes}
         tag_counts = {name: 0 for name in tags}
         scoped_counts = {name: 0 for name in tags}
+        assigned_counts = {name: {} for name in tags}
         for row in rows:
             names = self._row_tags(row)
             category = category_code(row['category']) or self.derive_class(names)
@@ -327,12 +358,17 @@ class Store:
                     tag_counts[name] += 1
                     if tags[name]['parent'] == category:
                         scoped_counts[name] += 1
+                    elif row['assigned'] in ('ai', 'manual', 'keywords'):
+                        # Explicitly classified images can have tags from other vocabulary groups.
+                        counts = assigned_counts[name]
+                        counts[category] = counts.get(category, 0) + 1
         ratio = (tx.get('display') or {}).get('popular_ratio', 0.05)
         popular = [name for name, count in sorted(tag_counts.items(), key=lambda item: (-item[1], item[0]))
                    if total and count >= max(1, round(total * ratio))]
         dimensions = [{'key': key, 'label': info['label'], 'order': info['order'],
                        'tags': [{'name': name, 'count': tag_counts[name], 'category': tags[name]['parent'],
-                                 'category_count': scoped_counts[name]} for name in info['names']]}
+                                 'category_count': scoped_counts[name],
+                                 'other_categories': assigned_counts[name]} for name in info['names']]}
                       for key, info in sorted(dims.items(), key=lambda item: item[1]['order'])]
         return {'classes': [{'key': key, 'label': value.get('label'), 'count': class_counts.get(key, 0)}
                             for key, value in sorted(classes.items())],
@@ -462,17 +498,26 @@ class Store:
             prompt = (config or {}).get('prompt', '') if isinstance(config, dict) else ''
             grade, grade_reason = self.content_grade(prompt)
             quality, quality_reason = self.quality_grade(width, height, stat.st_size)
-            names = self.auto_tags(prompt)
-            category = self.derive_class(names)
-            db.execute('''INSERT INTO images(id,path,name,width,height,size,created,sha256,metadata,config,grade,grade_reason,quality,quality_reason,category,tags) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            source = config.get('category_source') if isinstance(config, dict) else None
+            supplied = config.get('category') if source in ('ai', 'manual', 'keywords') else None
+            labels = config.get('tags') if supplied else None
+            if (supplied in ('A', 'B', 'C', 'D') and isinstance(labels, list)
+                    and all(isinstance(name, str) for name in labels)):
+                category, names = supplied, labels
+                locked = int(source in ('ai', 'manual'))
+            else:
+                names = self.auto_tags(prompt)
+                category, locked = self.derive_class(names), 0
+            db.execute('''INSERT INTO images(id,path,name,width,height,size,created,sha256,metadata,config,grade,grade_reason,quality,quality_reason,category,tags,taxonomy_locked) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(id) DO UPDATE SET name=excluded.name,width=excluded.width,height=excluded.height,
                        size=excluded.size,created=excluded.created,sha256=excluded.sha256,metadata=excluded.metadata,config=excluded.config,
                        grade=excluded.grade,grade_reason=excluded.grade_reason,quality=excluded.quality,quality_reason=excluded.quality_reason,
+                       taxonomy_locked=CASE WHEN images.taxonomy_locked=1 THEN 1 ELSE excluded.taxonomy_locked END,
                        category=CASE WHEN images.taxonomy_locked=1 THEN images.category ELSE excluded.category END,
                        tags=CASE WHEN images.taxonomy_locked=1 THEN images.tags ELSE excluded.tags END''',
                        (identity, str(path), path.name, width, height, stat.st_size, stat.st_mtime,
                         sha256(path), json.dumps(info, ensure_ascii=False), json.dumps(config, ensure_ascii=False),
-                        grade, grade_reason, quality, quality_reason, category, json.dumps(names, ensure_ascii=False)))
+                        grade, grade_reason, quality, quality_reason, category, json.dumps(names, ensure_ascii=False), locked))
             return identity
 
     def _bit_depth(self, path):
